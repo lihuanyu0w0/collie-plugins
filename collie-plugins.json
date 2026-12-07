@@ -1,0 +1,5 @@
+{
+  "plugins": [
+    "templates/acp-agent/plugin.json"
+  ]
+}

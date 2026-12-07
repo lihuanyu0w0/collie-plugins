@@ -1,0 +1,45 @@
+# collie-plugins
+
+Optional and early-stage plugins for [Collie](https://github.com/lihuanyu0w0/collie).
+
+Collie itself stays small. This repository hosts community plugins and starter templates for ACP engines, channels, and other extensions that do not belong in the core tree.
+
+## Install
+
+Requires a Collie CLI build that supports `collie plugin` (schema v2).
+
+Install the ACP agent template from this repository:
+
+```bash
+collie plugin add https://github.com/lihuanyu0w0/collie-plugins --id acp-agent
+```
+
+Or install from a local checkout:
+
+```bash
+git clone https://github.com/lihuanyu0w0/collie-plugins.git
+collie plugin add ./collie-plugins/templates/acp-agent
+```
+
+Useful follow-ups:
+
+```bash
+collie plugin ls
+collie plugin info acp-agent
+collie plugin validate --strict ./collie-plugins/templates/acp-agent
+```
+
+## Layout
+
+```text
+collie-plugins.json          # pack index for git installs
+templates/acp-agent/         # minimal ACP engine bridge template
+```
+
+## Contribute
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the `plugin.json` v2 contract, directory rules, and the acceptance checklist.
+
+## License
+
+[MIT](LICENSE)

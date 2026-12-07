@@ -1,0 +1,9 @@
+{
+  "id": "acp-agent",
+  "name": "ACP Agent Template",
+  "description": "Minimal ACP engine bridge template.",
+  "protocol": "acp",
+  "command": "acp-agent",
+  "args": [],
+  "bins": ["acp-agent"]
+}
