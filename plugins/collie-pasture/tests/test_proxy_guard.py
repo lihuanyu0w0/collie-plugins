@@ -50,10 +50,14 @@ class TestProxyGuard(unittest.TestCase):
         self.collie_dir.mkdir(mode=0o700)
         self.db_path = self.collie_dir / "herd.db"
         self.db_path.write_bytes(b"SQLite format 3\x00")
-        # Symlinked `collie` binary on PATH pointing to current Python interpreter
-        # so /proc/<our-pid>/exe matches _binaries() via stat() (not lstat()).
+        # Symlinked `collie` binary on PATH pointing to the current process executable
+        # so /proc/<our-pid>/exe (Linux) or proc_pidpath (macOS, including Framework Python.app)
+        # matches _binaries() via stat() (not lstat()).
+        self.current_exe = Path(
+            (service.darwin_pidpath(os.getpid()) if sys.platform == "darwin" else None) or sys.executable
+        ).resolve()
         self.collie_link = self.bin_dir / "collie"
-        os.symlink(Path(sys.executable).resolve(), self.collie_link)
+        os.symlink(self.current_exe, self.collie_link)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -65,7 +69,7 @@ class TestProxyGuard(unittest.TestCase):
         return mock.patch.dict(os.environ, {"PATH": str(self.bin_dir)}, clear=False)
 
     def test_binaries_follows_symlinks_and_path_entries(self) -> None:
-        exe_stat = Path(sys.executable).resolve().stat()
+        exe_stat = self.current_exe.stat()
         with self._with_symlinked_path():
             bins = proxy_guard._binaries()
         self.assertTrue(
@@ -159,6 +163,7 @@ class TestProxyGuard(unittest.TestCase):
         finally:
             hub_sock.close()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux /proc/self/net/tcp socket inode test")
     def test_sockets_parses_synthetic_tcp_and_tcp6_wildcard_tables(self) -> None:
         uid = os.getuid()
         hub_port = 7788
@@ -237,6 +242,38 @@ class TestProxyGuard(unittest.TestCase):
         ]:
             self._write_addr(raw)
             self.assertEqual(service.hub_port(self.collie_dir), expected, f"addr={raw!r}")
+
+    def test_parse_lsof_nul_and_unescape(self) -> None:
+        raw = (
+            b"p1234\x00u501\x00\n"
+            b"ftxt\x00tREG\x00D0x1000004\x00i9988\x00n/usr/local/bin/collie\x00\n"
+            b"f7\x00tREG\x00D0x1000004\x00i4242\x00n/tmp/dir\\x20name/herd.db\x00\n"
+            b"f9\x00tIPv6\x00n*:7788\x00TST=LISTEN\x00\n"
+        )
+        records = proxy_guard._parse_lsof_nul(raw)
+        self.assertEqual(len(records), 3)
+        self.assertEqual(records[0]["pid"], 1234)
+        self.assertEqual(records[0]["uid"], 501)
+        self.assertEqual(records[0]["fd"], "txt")
+        self.assertEqual(records[0]["dev"], 0x1000004)
+        self.assertEqual(records[0]["inode"], 9988)
+        self.assertEqual(records[1]["name"], "/tmp/dir name/herd.db")
+        self.assertTrue(proxy_guard._darwin_listener_matches(records[2], 7788))
+        self.assertFalse(proxy_guard._darwin_listener_matches(records[2], 7789))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS libproc/KERN_PROCARGS2 check")
+    def test_darwin_process_identity_helpers(self) -> None:
+        pid = os.getpid()
+        started = service.darwin_process_started(pid)
+        self.assertGreater(started, 0)
+        self.assertEqual(service.darwin_process_started(pid), started)
+        self.assertEqual(service.darwin_process_started(1), 0)
+        exe = service.darwin_pidpath(pid)
+        self.assertIsNotNone(exe)
+        self.assertTrue(Path(exe).is_file())
+        argv = service._darwin_procargs2(pid)
+        self.assertIsNotNone(argv)
+        self.assertGreaterEqual(len(argv), 1)
 
 
 if __name__ == "__main__":

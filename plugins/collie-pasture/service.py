@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""青青草原（collie-pasture）Linux 生命周期管理：锁防重入，pidfd 防 PID 复用，仅绑定 127.0.0.1。"""
+"""青青草原（collie-pasture）Linux / macOS 生命周期管理：锁防重入，进程启动时间戳与命令行验真防 PID 复用，仅绑定 127.0.0.1。"""
 
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import ctypes
 import fcntl
 import hashlib
 import hmac
@@ -17,6 +18,7 @@ import secrets
 import select
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -30,6 +32,136 @@ DEFAULTS = {
     "default_view": "topic",
 }
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+
+_DARWIN_PROC_PIDTBSDINFO = 3
+_DARWIN_SZOMB = 5
+_DARWIN_PIDPATH_MAX = 4096
+_DARWIN_CTL_KERN = 1
+_DARWIN_KERN_PROCARGS2 = 49
+_DARWIN_PROCARGS2_MAX = 2 * 1024 * 1024
+_DARWIN_LIBSYSTEM = None
+
+
+class _DarwinProcBsdInfo(ctypes.Structure):
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+def _darwin_libsystem():
+    global _DARWIN_LIBSYSTEM
+    if _DARWIN_LIBSYSTEM is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        lib.sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        lib.sysctl.restype = ctypes.c_int
+        _DARWIN_LIBSYSTEM = lib
+    return _DARWIN_LIBSYSTEM
+
+
+def darwin_process_started(pid: int) -> int:
+    if pid <= 1:
+        return 0
+    try:
+        lib = _darwin_libsystem()
+        info = _DarwinProcBsdInfo()
+        size = ctypes.sizeof(info)
+        rc = lib.proc_pidinfo(pid, _DARWIN_PROC_PIDTBSDINFO, 0, ctypes.byref(info), size)
+        uid = os.getuid()
+        if (
+            rc != size
+            or info.pbi_pid != pid
+            or info.pbi_status == _DARWIN_SZOMB
+            or info.pbi_uid != uid
+            or info.pbi_ruid != uid
+        ):
+            return 0
+        started = int(info.pbi_start_tvsec) * 1_000_000 + int(info.pbi_start_tvusec)
+        return started if started > 0 else 0
+    except OSError:
+        return 0
+
+
+def darwin_pidpath(pid: int) -> str | None:
+    if pid <= 1:
+        return None
+    try:
+        lib = _darwin_libsystem()
+        buf = ctypes.create_string_buffer(_DARWIN_PIDPATH_MAX)
+        rc = lib.proc_pidpath(pid, buf, _DARWIN_PIDPATH_MAX)
+        if rc <= 0:
+            return None
+        return os.fsdecode(buf.value)
+    except OSError:
+        return None
+
+
+def _darwin_procargs2(pid: int) -> list[bytes] | None:
+    if pid <= 1:
+        return None
+    try:
+        lib = _darwin_libsystem()
+        mib = (ctypes.c_int * 3)(_DARWIN_CTL_KERN, _DARWIN_KERN_PROCARGS2, pid)
+        size = ctypes.c_size_t(0)
+        if lib.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+            return None
+        if not 4 <= size.value <= _DARWIN_PROCARGS2_MAX:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if lib.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        raw = buf.raw[: size.value]
+        argc = struct.unpack_from("i", raw, 0)[0]
+        if not 1 <= argc <= 1024:
+            return None
+        pos = raw.index(b"\x00", 4)
+        while pos < len(raw) and raw[pos] == 0:
+            pos += 1
+        argv = []
+        for _ in range(argc):
+            end = raw.index(b"\x00", pos)
+            argv.append(raw[pos:end])
+            pos = end + 1
+        return argv
+    except (OSError, ValueError, struct.error):
+        return None
 
 
 class ServiceError(Exception):
@@ -158,6 +290,32 @@ def process_ticks(pid: int, collie_dir: Path) -> int | None:
     """完整匹配 UID、脚本、运行模式、数据目录与启动时刻。"""
     if type(pid) is not int or pid <= 1:
         return None
+    if sys.platform == "darwin":
+        try:
+            started = darwin_process_started(pid)
+            if started <= 0:
+                return None
+            proc_exe = darwin_pidpath(pid)
+            self_exe = darwin_pidpath(os.getpid())
+            if not proc_exe or not self_exe:
+                return None
+            if not os.path.samestat(Path(proc_exe).resolve().stat(), Path(self_exe).resolve().stat()):
+                return None
+            argv = _darwin_procargs2(pid)
+            expected_tail = [
+                b"-EsB",
+                os.fsencode(ENTRY),
+                b"_serve",
+                b"--data-dir",
+                os.fsencode(collie_dir.resolve()),
+            ]
+            if argv is None or len(argv) != 6 or argv[1:6] != expected_tail:
+                return None
+            if darwin_process_started(pid) != started:
+                return None
+            return started
+        except (OSError, IndexError, ValueError):
+            return None
     try:
         proc = Path("/proc") / str(pid)
         if proc.stat().st_uid != os.getuid():
@@ -353,7 +511,7 @@ def serve_foreground(collie_dir: Path) -> None:
 
 def _start(collie_dir: Path) -> None:
     load_config(collie_dir)
-    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+    if sys.platform != "darwin" and (not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal")):
         raise ServiceError("本机不支持安全停止所需的 pidfd")
     record = verified_record(collie_dir)
     if record:
@@ -396,6 +554,27 @@ def _stop(collie_dir: Path) -> None:
             pass
         refresh_hub_cache(collie_dir)
         return
+    if sys.platform == "darwin":
+        if verified_record(collie_dir) != record:
+            if process_ticks(record["pid"], collie_dir) != record["ticks"]:
+                _remove_record(collie_dir, record["instance_id"])
+                refresh_hub_cache(collie_dir)
+                return
+            raise ServiceError("进程身份已变化，请重试")
+        try:
+            os.kill(record["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            _remove_record(collie_dir, record["instance_id"])
+            refresh_hub_cache(collie_dir)
+            return
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if process_ticks(record["pid"], collie_dir) != record["ticks"]:
+                _remove_record(collie_dir, record["instance_id"])
+                refresh_hub_cache(collie_dir)
+                return
+            time.sleep(0.05)
+        raise ServiceError("服务尚未退出，保留运行记录")
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise ServiceError("本机不支持安全停止所需的 pidfd")
     try:
