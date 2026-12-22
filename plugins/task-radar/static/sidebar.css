@@ -1,10 +1,10 @@
 /* ==========================================================================
-   task-radar v0.9.6 · Scheme B Editorial Ink-Line Meadow (极简墨线牧场小丘)
+   task-radar v0.10.0 · Editorial Ink-Line Meadow Sidebar Styles
    + 3-Zone Monoline Weather Sky (Sun / Rain / Overcast) & Calm Grazing Sheep
    + Border Collie Real-Time Herding & Dashed Parabolic Fence Leap
    + Warm Paper Real-Time Runtime Pulse Strip (`pulse.running_tasks_count`)
    + One-Click Topic Rows with Bucket Semantic Accents (4-Theme Calibrated)
-   + Right-Aligned 24x24 SVG [⌄] Subagent/Swarm Status Drawer & Reverse-Chronological Archive
+   + Right-Aligned 24x24 SVG Chevron Subagent/Swarm Status Drawer & Reverse-Chronological Archive
    Zero Dark Charcoal Boxes · Zero Neon · Zero CDN
    ========================================================================== */
 
@@ -74,6 +74,24 @@
   --tr-pipe-active: #2D6CB4;
   --tr-toast-bg: rgba(250, 248, 245, 0.96);
 
+  /* Shared Immutable 16-Hue Topic Lanes Palette (Light Mode — 1:1 synced with right ribbons & bottom capsules) */
+  --tl-c0-rgb: 214, 72, 66;
+  --tl-c1-rgb: 206, 116, 18;
+  --tl-c2-rgb: 108, 144, 30;
+  --tl-c3-rgb: 22, 148, 86;
+  --tl-c4-rgb: 14, 142, 148;
+  --tl-c5-rgb: 52, 124, 176;
+  --tl-c6-rgb: 42, 86, 208;
+  --tl-c7-rgb: 102, 70, 202;
+  --tl-c8-rgb: 156, 62, 182;
+  --tl-c9-rgb: 200, 52, 118;
+  --tl-c10-rgb: 184, 140, 16;
+  --tl-c11-rgb: 56, 150, 52;
+  --tl-c12-rgb: 186, 54, 156;
+  --tl-c13-rgb: 176, 82, 46;
+  --tl-c14-rgb: 134, 108, 74;
+  --tl-c15-rgb: 96, 114, 138;
+
   /* Typography & Motion Curves */
   --tr-font-ui: "Cell Sans", "SF Pro Text", "PingFang SC", "Inter", system-ui, -apple-system, sans-serif;
   --tr-font-mono: "Google Sans Code", "Maple Mono CN", "JetBrains Mono", "SF Mono", Menlo, ui-monospace, monospace;
@@ -138,6 +156,24 @@
   --tr-pipe-idle: rgba(245, 240, 232, 0.14);
   --tr-pipe-active: #5291D6;
   --tr-toast-bg: rgba(23, 21, 19, 0.96);
+
+  /* Shared Immutable 16-Hue Topic Lanes Palette (Dark Mode) */
+  --tl-c0-rgb: 242, 118, 110;
+  --tl-c1-rgb: 240, 168, 72;
+  --tl-c2-rgb: 168, 206, 86;
+  --tl-c3-rgb: 74, 206, 142;
+  --tl-c4-rgb: 68, 204, 210;
+  --tl-c5-rgb: 112, 180, 228;
+  --tl-c6-rgb: 116, 156, 250;
+  --tl-c7-rgb: 160, 134, 246;
+  --tl-c8-rgb: 204, 124, 228;
+  --tl-c9-rgb: 240, 112, 168;
+  --tl-c10-rgb: 234, 198, 78;
+  --tl-c11-rgb: 120, 208, 116;
+  --tl-c12-rgb: 232, 118, 204;
+  --tl-c13-rgb: 228, 134, 96;
+  --tl-c14-rgb: 196, 168, 128;
+  --tl-c15-rgb: 152, 174, 202;
 }
 
 [data-theme="cool-dark"] {
@@ -196,6 +232,24 @@
   --tr-pipe-idle: rgba(236, 240, 248, 0.14);
   --tr-pipe-active: #5291D6;
   --tr-toast-bg: rgba(24, 25, 28, 0.96);
+
+  /* Shared Immutable 16-Hue Topic Lanes Palette (Dark Mode) */
+  --tl-c0-rgb: 242, 118, 110;
+  --tl-c1-rgb: 240, 168, 72;
+  --tl-c2-rgb: 168, 206, 86;
+  --tl-c3-rgb: 74, 206, 142;
+  --tl-c4-rgb: 68, 204, 210;
+  --tl-c5-rgb: 112, 180, 228;
+  --tl-c6-rgb: 116, 156, 250;
+  --tl-c7-rgb: 160, 134, 246;
+  --tl-c8-rgb: 204, 124, 228;
+  --tl-c9-rgb: 240, 112, 168;
+  --tl-c10-rgb: 234, 198, 78;
+  --tl-c11-rgb: 120, 208, 116;
+  --tl-c12-rgb: 232, 118, 204;
+  --tl-c13-rgb: 228, 134, 96;
+  --tl-c14-rgb: 196, 168, 128;
+  --tl-c15-rgb: 152, 174, 202;
 }
 
 [data-theme="cool-light"] {
@@ -405,7 +459,7 @@ html[data-embed="1"] .radar-rail {
   line-height: 1;
   display: inline-flex;
   align-items: center;
-  gap: 0;
+  gap: 3px;
   white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
@@ -1096,6 +1150,36 @@ html[data-embed="1"] .radar-rail {
 
 .status-dot--archived {
   background: var(--tr-archived-dot);
+}
+
+/* Shared Immutable Topic Color Dot (1:1 synced with right ribbons & bottom capsules) */
+.status-dot[data-tl-lane="0"] { --tl-dot-rgb: var(--tl-c0-rgb); }
+.status-dot[data-tl-lane="1"] { --tl-dot-rgb: var(--tl-c1-rgb); }
+.status-dot[data-tl-lane="2"] { --tl-dot-rgb: var(--tl-c2-rgb); }
+.status-dot[data-tl-lane="3"] { --tl-dot-rgb: var(--tl-c3-rgb); }
+.status-dot[data-tl-lane="4"] { --tl-dot-rgb: var(--tl-c4-rgb); }
+.status-dot[data-tl-lane="5"] { --tl-dot-rgb: var(--tl-c5-rgb); }
+.status-dot[data-tl-lane="6"] { --tl-dot-rgb: var(--tl-c6-rgb); }
+.status-dot[data-tl-lane="7"] { --tl-dot-rgb: var(--tl-c7-rgb); }
+.status-dot[data-tl-lane="8"] { --tl-dot-rgb: var(--tl-c8-rgb); }
+.status-dot[data-tl-lane="9"] { --tl-dot-rgb: var(--tl-c9-rgb); }
+.status-dot[data-tl-lane="10"] { --tl-dot-rgb: var(--tl-c10-rgb); }
+.status-dot[data-tl-lane="11"] { --tl-dot-rgb: var(--tl-c11-rgb); }
+.status-dot[data-tl-lane="12"] { --tl-dot-rgb: var(--tl-c12-rgb); }
+.status-dot[data-tl-lane="13"] { --tl-dot-rgb: var(--tl-c13-rgb); }
+.status-dot[data-tl-lane="14"] { --tl-dot-rgb: var(--tl-c14-rgb); }
+.status-dot[data-tl-lane="15"] { --tl-dot-rgb: var(--tl-c15-rgb); }
+
+.status-dot[data-tl-lane] {
+  width: 6.5px;
+  height: 6.5px;
+  background: rgb(var(--tl-dot-rgb));
+  box-shadow: 0 0 0 2px rgba(var(--tl-dot-rgb), 0.18);
+}
+
+.status-dot--archived[data-tl-lane] {
+  opacity: 0.72;
+  box-shadow: 0 0 0 1.5px rgba(var(--tl-dot-rgb), 0.14);
 }
 
 .pipe-title {

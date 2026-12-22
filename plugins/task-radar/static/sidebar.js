@@ -1,5 +1,5 @@
 /**
- * task-radar v0.9.6 · Scheme B Editorial Ink-Line Meadow (极简墨线牧场小丘)
+ * task-radar v0.10.0 · Editorial Ink-Line Meadow Sidebar Renderer
  * + 3-Zone Monoline Weather Sky (Sun / Rain / Overcast) & Calm Grazing Sheep
  * + Real-Time Border Collie Herding Sheep & Dashed Parabolic Fence Leap
  * + 3-Rule Anti-Miss Retention & Cross-State Dependency Linkage (Pinned Done Badge + Dep Chip Jump + Fence Gate Badge)
@@ -8,7 +8,7 @@
  * Pure deterministic local renderer (zero CDN, zero LLM tokens, zero XSS sinks):
  * - Upper Zone: Warm Paper surface (#F6F3EC light / Warm Obsidian dark) with a continuous
  *   gentle 1px ink-line rolling meadow hill, two minimal 2-rail wooden fences dividing the
- *   3 state zones (`待拍板` | `工作中` | `已完成`), hand-drawn minimalist cloud-sheep silhouettes
+ *   3 state zones (Pending | Running | Done), hand-drawn minimalist cloud-sheep silhouettes
  *   (exact 1:1 count for 0..10 + `+N` ink tag), and an expressive 1px ink-line Border Collie
  *   that patrols calmly when idle and sprints, crouches, and herds leaping sheep across the
  *   wooden fence along a dashed parabolic arc on real snapshot topic state transitions.
@@ -16,9 +16,9 @@
  *   active running tasks (`pulse.running_tasks_count`) + longest elapsed | next timer or blocked alert | completed today.
  * - Lower Zone: Warm-white ceramic topic rows (`#FFFDFB`) with bucket semantic accents (`pending` ochre,
  *   `running` cobalt, `done` moss) where clicking the main row button immediately opens the right-side
- *   Collie native topic drawer, paired with a right-aligned 24x24 SVG `[⌄]` chevron `<button>` toggling
+ *   Collie native topic drawer, paired with a right-aligned 24x24 SVG chevron `<button>` toggling
  *   the compact Subagent/Swarm live status drawer (Collie Router + up to 5 deduplicated workers +
- *   optional timer/dependency chips, zero text-summary walls), hover/focus-revealed `×` local archive
+ *   optional timer/dependency chips, zero text-summary walls), hover/focus-revealed local archive
  *   button for eligible done topics, and a clean reverse-chronological archive drawer at bottom.
  */
 (() => {
@@ -29,8 +29,9 @@
   const LOCAL_ARCHIVE_STORAGE_KEY = "taskRadar.archivedTopics.v1";
   const LOCAL_ARCHIVE_TTL_MS = 30 * 86400 * 1000;
   const VALID_THEMES = new Set(["warm-light", "cool-dark", "cool-light", "warm-dark"]);
-  const PLUGIN_VERSION = "0.9.6";
+  const PLUGIN_VERSION = "0.10.0";
   const VERSION = PLUGIN_VERSION;
+  const TOPIC_LANE_COUNT = 16;
 
   const Physics = window.TaskRadarPhysics || null;
   if (!Physics) {
@@ -513,6 +514,7 @@
     }
 
     applyEffectiveState({ suppressFlow: true });
+    postToParent({ type: "task-radar-archive-changed", action: "archive", key });
     return true;
   }
 
@@ -529,6 +531,7 @@
     writeLocalArchivedMap(store);
 
     applyEffectiveState({ suppressFlow: true });
+    postToParent({ type: "task-radar-archive-changed", action: "restore", key });
     if (!state.reducedMotion) {
       spawnLandingRipple("done");
     }
@@ -4308,6 +4311,15 @@
 
         const dot = document.createElement("span");
         dot.className = `status-dot status-dot--${row.bucket}`;
+        if (
+          row.topic &&
+          Number.isInteger(row.topic.color_index) &&
+          row.topic.color_index >= 0 &&
+          row.topic.color_index < TOPIC_LANE_COUNT
+        ) {
+          dot.dataset.tlLane = String(row.topic.color_index);
+          nodeEl.dataset.tlLane = String(row.topic.color_index);
+        }
         dot.setAttribute("aria-hidden", "true");
 
         const title = document.createElement("span");
@@ -4604,6 +4616,14 @@
 
       const dot = document.createElement("span");
       dot.className = "status-dot status-dot--archived";
+      if (
+        t &&
+        Number.isInteger(t.color_index) &&
+        t.color_index >= 0 &&
+        t.color_index < TOPIC_LANE_COUNT
+      ) {
+        dot.dataset.tlLane = String(t.color_index);
+      }
       dot.setAttribute("aria-hidden", "true");
 
       const title = document.createElement("span");
@@ -4823,6 +4843,17 @@
       return pluginMatch[1] + "/_task_radar";
     }
     try {
+      if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+        const meta = document.querySelector('meta[name="collie-plugin-proxy-prefix"]');
+        const content =
+          meta && typeof meta.getAttribute === "function" ? meta.getAttribute("content") : "";
+        const pref = String(content || "").trim().replace(/\/+$/, "");
+        if (pref && pref.startsWith("/")) return pref + "/_task_radar";
+      }
+    } catch (_err) {
+      // ignore
+    }
+    try {
       if (typeof window.__colliePluginProxyPrefix === "string") {
         const pref = window.__colliePluginProxyPrefix.replace(/\/+$/, "");
         if (pref) return pref + "/_task_radar";
@@ -4846,18 +4877,23 @@
   }
 
   function startPollFallback() {
+    if (state.parentStreaming) return;
     if (state.pollTimer) return;
     if (state.connMode !== "error") setConnStatus("poll");
     state.pollTimer = window.setInterval(async () => {
+      if (state.parentStreaming) {
+        stopPollFallback();
+        return;
+      }
       try {
         const snap = await fetchJsonSnapshot(API_BASE + "/api/snapshot");
         setConnStatus("live");
         applyBackendSnapshot(snap);
-        if (!state.eventSource) {
+        if (!state.eventSource && !state.parentStreaming) {
           connectLiveStream();
         }
       } catch (err) {
-        setConnStatus("error", err && err.message ? err.message : "网络异常");
+        setConnStatus("error", err && err.message ? err.message : "Network error");
       }
     }, 4500);
   }
@@ -4869,7 +4905,25 @@
     }
   }
 
+  function closeLiveStream() {
+    if (state.embedFallbackTimer) {
+      window.clearTimeout(state.embedFallbackTimer);
+      state.embedFallbackTimer = null;
+    }
+    if (state.eventSource) {
+      try {
+        if (typeof state.eventSource.close === "function") {
+          state.eventSource.close();
+        }
+      } catch (_err) {
+        // ignore close errors
+      }
+      state.eventSource = null;
+    }
+  }
+
   function connectLiveStream() {
+    if (state.parentStreaming) return;
     if (typeof window.EventSource !== "function") {
       startPollFallback();
       return;
@@ -4906,6 +4960,8 @@
 
   async function bootstrapData() {
     const params = new URLSearchParams((window.location && window.location.search) || "");
+    const isEmbedded = params.get("embed") === "1" && Boolean(window.parent && window.parent !== window);
+    state.isEmbedded = isEmbedded;
     if (params.get("embed") === "1" && document.documentElement) {
       document.documentElement.dataset.embed = "1";
     }
@@ -4923,6 +4979,30 @@
     if (window.__TASK_RADAR_BOOTSTRAP__ && typeof window.__TASK_RADAR_BOOTSTRAP__ === "object") {
       setConnStatus("live");
       applyBackendSnapshot(window.__TASK_RADAR_BOOTSTRAP__);
+    } else if (isEmbedded) {
+      // Reuse the host inject.js EventSource via same-origin postMessage to avoid opening a duplicate SSE stream.
+      // Only fall back to a direct EventSource if the parent never streams a snapshot within 4.5s.
+      if (!state.parentStreaming && typeof window.setTimeout === "function") {
+        state.embedFallbackTimer = window.setTimeout(() => {
+          state.embedFallbackTimer = null;
+          if (!state.parentStreaming && !state.eventSource) {
+            connectLiveStream();
+          }
+        }, 4500);
+      }
+      if (!state.hasBaseline) {
+        try {
+          const snap = await fetchJsonSnapshot(API_BASE + "/api/snapshot");
+          if (!state.parentStreaming) {
+            setConnStatus("live");
+            applyBackendSnapshot(snap);
+          }
+        } catch (err) {
+          if (!state.parentStreaming) {
+            setConnStatus("error", err && err.message ? err.message : "Connection failed");
+          }
+        }
+      }
     } else {
       try {
         const snap = await fetchJsonSnapshot(API_BASE + "/api/snapshot");
@@ -4930,7 +5010,7 @@
         applyBackendSnapshot(snap);
         connectLiveStream();
       } catch (err) {
-        setConnStatus("error", err && err.message ? err.message : "连接失败");
+        setConnStatus("error", err && err.message ? err.message : "Connection failed");
         startPollFallback();
       }
     }
@@ -5158,6 +5238,9 @@
         }
       } else if (msg.type === "task-radar-snapshot" && msg.snapshot) {
         state.hasInjectParent = true;
+        state.parentStreaming = true;
+        closeLiveStream();
+        stopPollFallback();
         setConnStatus("live");
         applyBackendSnapshot(msg.snapshot);
       } else if (msg.type === "task-radar-request-counts") {
@@ -5172,6 +5255,9 @@
       } else if (msg.type === "task-radar-expand-topic" && msg.topic) {
         state.hasInjectParent = true;
         jumpToTopicByName(msg.topic);
+      } else if (msg.type === "task-radar-archive-changed") {
+        state.hasInjectParent = true;
+        applyEffectiveState({ suppressFlow: true });
       }
     });
   }

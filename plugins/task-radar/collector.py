@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Strictly read-only telemetry collector for Collie `task-radar` plugin (v0.9.6).
+"""Strictly read-only telemetry collector for Collie `task-radar` plugin (v0.10.0).
 
 Data sources (100% read-only, Python standard library only):
 1. `~/.collie/herd.db` opened exclusively with SQLite URI `mode=ro` + `PRAGMA query_only=ON`.
 2. `~/.collie/router/memory/tasks/*.md` (and `done/*.md` slugs) scanned read-only.
 
-Key v0.9.6 semantics:
+Key v0.10.0 semantics:
 - Single authoritative source of truth for 3-rule anti-miss bucket retention
   (Rule 1 Active Dependency Pin, Rule 2 12h Cooldown + Unread Highlight, Rule 3 Explicit Closure).
+- Immutable 16-hue collision-avoiding topic color allocation aligned across sidebar and Topic Lanes.
 - Strict per-trigger `router_active_turn` topic attribution (never hijacking unrelated `chat:main` topics).
 - Per-topic unstarved `latest_entry_id` / `recent_events` lookup across active, unread, pinned,
   pending-card, open-task, and dependency-linked topics regardless of 24h cutoff.
-- Subagent/Swarm live worker metadata + remote machine aliases + `pulse.running_tasks_count`.
+- Subagent/Swarm live worker metadata, empty-topic worker fallback binding with DB-mtime caching,
+  remote machine aliases, and `pulse.running_tasks_count`.
 
 Security & privacy invariants:
 - NEVER writes to `herd.db`, `tasks/*.md`, or any file in `~/.collie/`.
@@ -23,16 +25,40 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote
 
-__version__ = "0.9.6"
+__version__ = "0.10.0"
 
+TOPIC_LANE_COUNT = 16
+TOPIC_COLOR_REGISTRY_VERSION = 2
+# Circular perceptual hue order of the 16 lanes (c0..c9 preserved from v1, c10..c15 fill perceptual gaps).
+TOPIC_HUE_RING_ORDER: Tuple[int, ...] = (
+    0,   # ~2°   Coral Red
+    13,  # ~16°  Terracotta Clay
+    1,   # ~31°  Amber Orange
+    14,  # ~34°  Warm Bronze (muted)
+    10,  # ~45°  Marigold Gold
+    2,   # ~79°  Moss Olive
+    11,  # ~118° Meadow Leaf
+    3,   # ~151° Emerald Green
+    4,   # ~183° Teal Cyan
+    5,   # ~205° Slate Azure
+    15,  # ~214° Cool Slate (muted)
+    6,   # ~224° Cobalt Blue
+    7,   # ~255° Indigo
+    8,   # ~287° Violet
+    12,  # ~314° Orchid Plum
+    9,   # ~333° Rose Magenta
+)
+_TOPIC_HUE_RING_POS: Dict[int, int] = {lane: idx for idx, lane in enumerate(TOPIC_HUE_RING_ORDER)}
 DEFAULT_LOOKBACK_DAYS = 7
 DEFAULT_UNARCHIVED_WINDOW_SEC = 24 * 3600
 DONE_COOLDOWN_WINDOW_SEC = 12 * 3600
@@ -68,6 +94,53 @@ _SECRET_PATTERNS: List[Tuple[re.Pattern[str], str]] = [
     # Generic key=value secret assignments
     (re.compile(r"\b((?:api[_-]?key|secret|password|passwd|token|access_token|refresh_token|private_key|authorization|cookie|bearer|peer_card_secret)\s*[:=]\s*[\"']?)[^\s\"',;}{]{6,}", re.I), r"\1[REDACTED]"),
 ]
+# Exact per-pattern C-speed substring guards (each is a strict mathematical superset of its regex).
+_SECRET_P1_QUERY_KEYS: Tuple[str, ...] = ("token=", "key=", "secret=", "password=", "passwd=", "auth=", "jwt=", "sk=", "ak=")
+_SECRET_P2_PREFIXES: Tuple[str, ...] = ("bearer", "basic", "token")
+_SECRET_P3_PREFIXES: Tuple[str, ...] = ("sk-", "apv_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-")
+_SECRET_P5_KEYS: Tuple[str, ...] = ("key", "secret", "passw", "token", "auth", "cookie", "bearer")
+_ENTRY_DEP_CJK_TOKENS: Tuple[str, ...] = ("依赖", "前置", "等待", "阻塞", "下游", "交棒")
+_ENTRY_DEP_ASCII_TOKENS: Tuple[str, ...] = ("depends", "waiting", "blocked", "blocks")
+_ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$")
+_ASCII_ALIAS_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_ALIAS_BOUNDARY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+_WORD_BOUNDARY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+def _might_have_entry_dep_cue(text: str) -> bool:
+    """Fast C-speed superset pre-filter for `_ENTRY_DEP_CUE_RE`."""
+    if not text:
+        return False
+    for tok in _ENTRY_DEP_CJK_TOKENS:
+        if tok in text:
+            return True
+    if "待" in text and "完成" in text:
+        return True
+    low = text.lower()
+    for tok in _ENTRY_DEP_ASCII_TOKENS:
+        if tok in low:
+            return True
+    return False
+
+_UNTOPICKED_BIND_TTL_SEC = 5.0
+_UNTOPICKED_BIND_CACHE_MAX = 64
+_UNTOPICKED_BIND_LOCK = threading.Lock()
+_UNTOPICKED_BIND_CACHE: Dict[Tuple[Any, ...], Tuple[float, Dict[str, str]]] = {}
+
+_TASK_MD_CACHE_MAX = 16
+_TASK_MD_LOCK = threading.Lock()
+_TASK_MD_CACHE: Dict[
+    Tuple[Any, ...],
+    Tuple[List[Dict[str, Any]], Dict[str, float], Dict[str, Dict[str, Any]]],
+] = {}
+
+_PARSE_CACHE_LOCK = threading.Lock()
+_WORKER_PARSE_CACHE_MAX = 2048
+_WORKER_PARSE_CACHE: Dict[Tuple[str, str], Tuple[Any, str, Tuple[Any, ...]]] = {}
+_TIMER_PARSE_CACHE_MAX = 1024
+_TIMER_PARSE_CACHE: Dict[Tuple[str, str], Tuple[str, Tuple[Any, ...]]] = {}
+_CARD_SCAN_CACHE_MAX = 16
+_CARD_SCAN_CACHE: Dict[Tuple[str, int, int], Tuple[int, int, int, Tuple[str, ...]]] = {}
 
 _NORM_RE = re.compile(r"[\s\[\]【】()（）「」『』:：\-_·—/|.,，。!！?？]+")
 _TOPIC_TAG_RE = re.compile(r"\[topic\s*:\s*([^\]]+)\]", re.I)
@@ -145,17 +218,36 @@ def redact_text(raw: Any, max_len: int = 160) -> str:
     """Sanitize and single-line truncate text, stripping tokens/secrets/control chars."""
     if raw is None:
         return ""
-    text = str(raw)
-    # Strip markdown code fence noise & collapse whitespace
-    text = text.replace("\x00", "")
-    text = re.sub(r"[\r\n\t]+", " ", text)
-    text = re.sub(r"\s{2,}", " ", text).strip()
+    text = raw if isinstance(raw, str) else str(raw)
     if not text:
         return ""
-    for pat, repl in _SECRET_PATTERNS:
-        text = pat.sub(repl, text)
-    # Strip leading markdown decorators for cleaner badges
-    text = re.sub(r"^[*#>\-` ]+", "", text).strip()
+    if "\x00" in text:
+        text = text.replace("\x00", "")
+    # Collapse whitespace (C-speed split/join) and strip leading markdown decorators BEFORE
+    # secret redaction and truncation so padding/decorators can never split a secret across a cutoff.
+    text = " ".join(text.split()).lstrip("*#>-` ").strip()
+    if not text:
+        return ""
+    low = text.lower()
+    if "://" in low and "@" in low:
+        text = _SECRET_PATTERNS[0][0].sub(_SECRET_PATTERNS[0][1], text)
+        low = text.lower()
+    if "=" in low and ("?" in low or "&" in low) and any(k in low for k in _SECRET_P1_QUERY_KEYS):
+        text = _SECRET_PATTERNS[1][0].sub(_SECRET_PATTERNS[1][1], text)
+        low = text.lower()
+    if any(k in low for k in _SECRET_P2_PREFIXES):
+        text = _SECRET_PATTERNS[2][0].sub(_SECRET_PATTERNS[2][1], text)
+        low = text.lower()
+    if any(k in low for k in _SECRET_P3_PREFIXES):
+        text = _SECRET_PATTERNS[3][0].sub(_SECRET_PATTERNS[3][1], text)
+        low = text.lower()
+    if "eyJ" in text:
+        text = _SECRET_PATTERNS[4][0].sub(_SECRET_PATTERNS[4][1], text)
+        low = text.lower()
+    if (":" in low or "=" in low) and any(k in low for k in _SECRET_P5_KEYS):
+        text = _SECRET_PATTERNS[5][0].sub(_SECRET_PATTERNS[5][1], text)
+    # Strip any residual leading markdown decorators for cleaner badges
+    text = text.lstrip("*#>-` ").strip()
     if max_len > 0 and len(text) > max_len:
         return text[: max_len - 1].rstrip() + "…"
     return text
@@ -164,8 +256,30 @@ def redact_text(raw: Any, max_len: int = 160) -> str:
 def _first_meaningful_line(raw: Any, max_len: int = 120) -> str:
     if not raw:
         return ""
-    for line in str(raw).splitlines():
-        cleaned = redact_text(line, max_len=max_len)
+    s = raw if isinstance(raw, str) else str(raw)
+    if "\r" in s and "\n" not in s:
+        for line in s.splitlines():
+            stripped = line.strip()
+            if not stripped or not stripped.lstrip("*#>-` "):
+                continue
+            cleaned = redact_text(stripped, max_len=max_len)
+            if cleaned:
+                return cleaned
+        return ""
+    start = 0
+    n = len(s)
+    while start < n:
+        nl = s.find("\n", start)
+        if nl < 0:
+            line = s[start:]
+            start = n
+        else:
+            line = s[start:nl]
+            start = nl + 1
+        stripped = line.strip()
+        if not stripped or not stripped.lstrip("*#>-` "):
+            continue
+        cleaned = redact_text(stripped, max_len=max_len)
         if cleaned:
             return cleaned
     return ""
@@ -173,6 +287,217 @@ def _first_meaningful_line(raw: Any, max_len: int = 120) -> str:
 
 def _norm_topic(name: str) -> str:
     return _NORM_RE.sub("", (name or "").strip().lower())
+
+
+def canonical_topic_color_key(name: str) -> str:
+    """Canonical normalized key for immutable topic -> color index lookup."""
+    nk = _norm_topic(name)
+    if nk:
+        return nk
+    return re.sub(r"\s+", " ", (name or "").strip().lower())
+
+
+def hash_topic_color_index(name: str, lane_count: int = TOPIC_LANE_COUNT) -> int:
+    """Deterministic FNV-1a 32-bit hash mapping a topic name to [0, lane_count)."""
+    key = canonical_topic_color_key(name)
+    h = 2166136261
+    for ch in key:
+        h ^= ord(ch)
+        h = (h * 16777619) & 0xFFFFFFFF
+    return h % max(1, int(lane_count))
+
+
+def _hue_ring_distance(a: int, b: int, lane_count: int = TOPIC_LANE_COUNT) -> int:
+    ia, ib = int(a), int(b)
+    if lane_count == len(TOPIC_HUE_RING_ORDER) and ia in _TOPIC_HUE_RING_POS and ib in _TOPIC_HUE_RING_POS:
+        diff = abs(_TOPIC_HUE_RING_POS[ia] - _TOPIC_HUE_RING_POS[ib])
+    else:
+        diff = abs(ia - ib)
+    return min(diff, lane_count - diff)
+
+
+def _coprime_stride(lane_count: int) -> int:
+    for cand in (5, 3, 7, 1):
+        if lane_count <= 1 or math.gcd(cand, lane_count) == 1:
+            return cand
+    return 1
+
+
+def pick_anti_collision_lane(
+    topic_key: str,
+    used_lanes: Iterable[int],
+    lane_count: int = TOPIC_LANE_COUNT,
+    adjacent_lanes: Optional[Iterable[int]] = None,
+) -> int:
+    """Pick an active-collision-avoidant hue on the 16-color ring seeded from FNV-1a.
+
+    Priority:
+    1. Strictly prefer color indices used by 0 active topics first, else the least-used index.
+    2. Avoid immediately adjacent hues (ring distance < 2) relative to adjacent topics if possible.
+    3. Spread evenly around the perceptual hue ring and break ties deterministically via FNV-1a stride.
+    """
+    n = max(1, int(lane_count))
+    base = hash_topic_color_index(topic_key, n)
+    used_list = [int(x) for x in used_lanes if isinstance(x, int) and not isinstance(x, bool) and 0 <= x < n]
+    adj_list = [
+        int(x)
+        for x in (adjacent_lanes or ())
+        if isinstance(x, int) and not isinstance(x, bool) and 0 <= x < n
+    ]
+    if not adj_list and used_list:
+        adj_list = [used_list[-1]]
+    if not used_list and not adj_list:
+        return base
+
+    counts: Dict[int, int] = {i: 0 for i in range(n)}
+    for x in used_list:
+        counts[x] += 1
+    unique_used = set(used_list)
+    unique_adj = set(adj_list)
+    unique_recent = set(used_list[-min(len(used_list), n - 1) :]) if used_list else set()
+    stride = _coprime_stride(n)
+
+    best_lane = base
+    best_score: Optional[Tuple[int, int, int, int, int, int]] = None
+    for step in range(n):
+        cand = (base + step * stride) % n
+        usage = counts[cand]
+        min_d_adj = min((_hue_ring_distance(cand, x, n) for x in unique_adj), default=n // 2)
+        non_adj_bonus = 1 if (not unique_adj or min_d_adj >= 2) else 0
+        min_d_all = min((_hue_ring_distance(cand, x, n) for x in unique_used), default=n // 2)
+        min_d_recent = min((_hue_ring_distance(cand, x, n) for x in unique_recent), default=n // 2)
+        score = (
+            -usage,
+            non_adj_bonus,
+            min(min_d_adj, 3),
+            min(min_d_recent, 3),
+            min_d_all,
+            -step,
+        )
+        if best_score is None or score > best_score:
+            best_score = score
+            best_lane = cand
+    return best_lane
+
+
+def resolve_immutable_topic_colors(
+    topics_out: List[Dict[str, Any]],
+    color_registry: Optional[Dict[str, int]] = None,
+    lane_count: int = TOPIC_LANE_COUNT,
+    *,
+    dedupe_active_collisions: bool = False,
+    reassigned_keys_out: Optional[Set[str]] = None,
+) -> Tuple[Dict[str, int], bool]:
+    """Assign and lock immutable `color_index` (0..15) on every topic.
+
+    Guarantees:
+    - Any key already present in `color_registry` is NEVER changed during normal operation
+      (0 color jumps across status transitions, reloads, or restarts).
+    - Brand-new active topics strictly pick an index used by 0 active topics first (avoiding
+      immediately adjacent hues if possible), else the least-used active index.
+    - During one-time migration (`dedupe_active_collisions=True`, v1 10-hue -> v2 16-hue),
+      non-colliding active topics keep their existing colors stable and ONLY colliding
+      duplicates among currently active topics are reassigned so no two active topics share
+      a color (up to `lane_count`).
+    """
+    n = max(1, int(lane_count))
+    resolved: Dict[str, int] = {}
+    if isinstance(color_registry, dict):
+        for k, v in color_registry.items():
+            if not isinstance(k, str) or not k or isinstance(v, bool):
+                continue
+            try:
+                iv = int(v)
+            except (ValueError, TypeError):
+                continue
+            if 0 <= iv < n:
+                resolved[k] = iv
+
+    changed = False
+
+    # Partition into active (non-archived / live) and archived topics, preserving display order.
+    active_items: List[Tuple[Dict[str, Any], str, str]] = []
+    archived_items: List[Tuple[Dict[str, Any], str, str]] = []
+    for item in topics_out:
+        if not isinstance(item, dict):
+            continue
+        tname = str(item.get("topic") or item.get("title") or item.get("id") or "")
+        key = canonical_topic_color_key(tname)
+        if item.get("bucket") != "archived":
+            active_items.append((item, key, tname))
+        else:
+            archived_items.append((item, key, tname))
+
+    # Pass 1: Claim existing stable colors on active topics first so new assignments and
+    # v1->v2 migration reassignments know the complete set of claimed active colors.
+    claimed_active_lanes: Set[int] = set()
+    active_lanes: List[int] = []
+    active_pos_lane: Dict[int, int] = {}
+    pending_active: List[Tuple[int, Dict[str, Any], str, str, bool]] = []
+    seen_active_keys: Dict[str, int] = {}
+
+    for pos, (item, key, tname) in enumerate(active_items):
+        if key and key in seen_active_keys:
+            lane_v = seen_active_keys[key]
+            active_pos_lane[pos] = lane_v
+            continue
+        if key in resolved:
+            lane_v = resolved[key]
+            if dedupe_active_collisions and lane_v in claimed_active_lanes:
+                pending_active.append((pos, item, key, tname, True))
+            else:
+                claimed_active_lanes.add(lane_v)
+                active_lanes.append(lane_v)
+                active_pos_lane[pos] = lane_v
+                if key:
+                    seen_active_keys[key] = lane_v
+        else:
+            pending_active.append((pos, item, key, tname, False))
+
+    # Pass 2: Assign brand-new active topics and (only on migration) colliding active duplicates.
+    for pos, item, key, tname, is_reassignment in pending_active:
+        if key and key in seen_active_keys:
+            active_pos_lane[pos] = seen_active_keys[key]
+            continue
+        adj_lanes = [active_pos_lane[p] for p in (pos - 1, pos + 1) if p in active_pos_lane]
+        lane = pick_anti_collision_lane(
+            key or tname,
+            active_lanes,
+            n,
+            adjacent_lanes=adj_lanes,
+        )
+        active_pos_lane[pos] = lane
+        active_lanes.append(lane)
+        claimed_active_lanes.add(lane)
+        if key:
+            seen_active_keys[key] = lane
+            if resolved.get(key) != lane:
+                resolved[key] = lane
+                changed = True
+                if is_reassignment and reassigned_keys_out is not None:
+                    reassigned_keys_out.add(key)
+
+    for pos, (item, key, _tname) in enumerate(active_items):
+        item["color_index"] = resolved[key] if key in resolved else active_pos_lane.get(pos, 0)
+
+    # Pass 3: Archived topics keep existing colors; brand-new archived topics also spread evenly.
+    all_lanes: List[int] = list(active_lanes)
+    for _item, key, _tname in archived_items:
+        if key in resolved:
+            all_lanes.append(resolved[key])
+
+    for item, key, tname in archived_items:
+        if key in resolved:
+            lane = resolved[key]
+        else:
+            lane = pick_anti_collision_lane(key or tname, all_lanes, n)
+            if key:
+                resolved[key] = lane
+                changed = True
+            all_lanes.append(lane)
+        item["color_index"] = lane
+
+    return resolved, changed
 
 
 def _entry_id_num(raw: Any) -> int:
@@ -261,27 +586,41 @@ def _parse_iso_ts(raw: Any) -> Optional[float]:
         # Handle trailing Z
         if s.endswith("Z"):
             s = s[:-1] + "+00:00"
-        # Trim sub-microsecond nanoseconds (Python <3.11 fromisoformat accepts max 6 fractional digits)
-        m = re.match(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$", s)
-        if m:
-            base, frac, tz = m.groups()
-            if frac:
-                frac = (frac + "000000")[:6]
-                s = f"{base}.{frac}{tz}"
-            else:
-                s = f"{base}{tz}"
+        # Fast zero-regex nanosecond trimming for standard RFC3339 timestamps (Python <3.11 accepts <=6 frac digits)
+        if len(s) > 20 and s[19] == ".":
+            idx = 20
+            slen = len(s)
+            while idx < slen and "0" <= s[idx] <= "9":
+                idx += 1
+            frac_len = idx - 20
+            if frac_len > 6:
+                s = s[:26] + s[idx:]
+            elif frac_len < 6:
+                s = s[:idx] + ("0" * (6 - frac_len)) + s[idx:]
         dt = _dt.datetime.fromisoformat(s)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=_dt.timezone.utc)
         ts = dt.timestamp()
         return ts if ts > 100_000_000 else None
     except Exception:
-        return None
+        try:
+            m = _ISO_TS_RE.match(s)
+            if not m:
+                return None
+            base, frac, tz = m.groups()
+            s2 = f"{base}.{(frac + '000000')[:6]}{tz}" if frac else f"{base}{tz}"
+            dt = _dt.datetime.fromisoformat(s2)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_dt.timezone.utc)
+            ts = dt.timestamp()
+            return ts if ts > 100_000_000 else None
+        except Exception:
+            return None
 
 
-def _format_iso_local(ts: float) -> str:
-    local_tz = _dt.datetime.now().astimezone().tzinfo or _dt.timezone.utc
-    return _dt.datetime.fromtimestamp(ts, tz=local_tz).isoformat(timespec="seconds")
+def _format_iso_local(ts: float, local_tz: Optional[_dt.tzinfo] = None) -> str:
+    tz = local_tz if local_tz is not None else (_dt.datetime.now().astimezone().tzinfo or _dt.timezone.utc)
+    return _dt.datetime.fromtimestamp(ts, tz=tz).isoformat(timespec="seconds")
 
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{2,128}$")
@@ -317,7 +656,86 @@ def _parse_expiry_ts(raw: Any) -> int:
     return int(parsed) if parsed is not None and parsed > 0 else 0
 
 
-def _probe_worker_activity_mtime(collie_dir: Path, worker_data: Dict[str, Any]) -> Optional[float]:
+def _safe_stat_sig(path: Path) -> Tuple[int, int]:
+    """Return `(st_mtime_ns, st_size)` for a file/dir, or `(0, 0)` if inaccessible."""
+    try:
+        st = os.stat(path)
+        return int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return 0, 0
+
+
+def _db_file_identity(db_path: Path) -> Tuple[str, int, int]:
+    """Return `(path_str, st_dev, st_ino)` so recreated/replaced DB files invalidate scan watermarks."""
+    try:
+        st = os.stat(db_path)
+        return str(db_path), int(st.st_dev), int(st.st_ino)
+    except OSError:
+        return str(db_path), 0, 0
+
+
+def db_wal_signature(db_path: Path) -> Tuple[int, int, int, int]:
+    """Return `(db_mtime_ns, db_size, wal_mtime_ns, wal_size)` without opening SQLite."""
+    db_mt, db_sz = _safe_stat_sig(db_path)
+    wal_path = Path(str(db_path) + "-wal")
+    wal_mt, wal_sz = _safe_stat_sig(wal_path)
+    return db_mt, db_sz, wal_mt, wal_sz
+
+
+def _dir_md_signature(dir_path: Path) -> Tuple[int, Tuple[Tuple[str, int, int], ...]]:
+    """Lightweight `os.scandir` signature `(dir_mtime_ns, ((name, mtime_ns, size), ...))` for `*.md`."""
+    try:
+        dir_mt = int(os.stat(dir_path).st_mtime_ns)
+    except OSError:
+        return 0, ()
+    entries: List[Tuple[str, int, int]] = []
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".md"):
+                    continue
+                try:
+                    st = entry.stat()
+                    entries.append((name, int(st.st_mtime_ns), int(st.st_size)))
+                except OSError:
+                    continue
+    except OSError:
+        return dir_mt, ()
+    entries.sort()
+    return dir_mt, tuple(entries)
+
+
+def compute_source_signature(
+    collie_dir: Optional[Path] = None,
+    *,
+    color_registry_path: Optional[Path] = None,
+    worker_probe_paths: Iterable[str] = (),
+) -> Tuple[Any, ...]:
+    """Fast filesystem signature over herd.db (+wal), tasks/*.md (+done/), topic_colors.json,
+    and active worker heartbeat files for snapshot-level change detection."""
+    cdir = get_collie_dir(collie_dir)
+    db_sig = db_wal_signature(cdir / "herd.db")
+    tasks_dir = cdir / "router" / "memory" / "tasks"
+    open_tasks_sig = _dir_md_signature(tasks_dir)
+    done_tasks_sig = _dir_md_signature(tasks_dir / "done")
+    color_sig = _safe_stat_sig(color_registry_path) if color_registry_path is not None else (0, 0)
+    hb_sigs: List[Tuple[str, int, int]] = []
+    for p_str in sorted(set(worker_probe_paths)):
+        if not p_str:
+            continue
+        mt, sz = _safe_stat_sig(Path(p_str))
+        hb_sigs.append((p_str, mt, sz))
+    return (db_sig, open_tasks_sig, done_tasks_sig, color_sig, tuple(hb_sigs))
+
+
+def _probe_worker_activity_mtime(
+    collie_dir: Path,
+    worker_data: Dict[str, Any],
+    *,
+    cdir_root: Optional[Path] = None,
+    matched_paths_out: Optional[List[str]] = None,
+) -> Optional[float]:
     """Read-only `os.stat` probe of worker transcript/pane files strictly inside `${COLLIE_DIR}`.
 
     Only checks paths under `collie_dir / "transcripts"` and `collie_dir / "panes"`,
@@ -334,10 +752,11 @@ def _probe_worker_activity_mtime(collie_dir: Path, worker_data: Dict[str, Any]) 
     if not valid_session and not valid_pane:
         return None
 
-    try:
-        cdir_root = collie_dir.resolve()
-    except OSError:
-        return None
+    if cdir_root is None:
+        try:
+            cdir_root = collie_dir.resolve()
+        except OSError:
+            return None
 
     candidates: List[Path] = []
     tr_root = cdir_root / "transcripts"
@@ -367,12 +786,19 @@ def _probe_worker_activity_mtime(collie_dir: Path, worker_data: Dict[str, Any]) 
         if key in seen:
             continue
         seen.add(key)
+        # Fast existence stat before expensive Path.resolve(); preserve strict symlink containment check.
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
         try:
             resolved_p = p.resolve()
             resolved_p.relative_to(cdir_root)
         except (OSError, ValueError):
             continue
-        mt = _safe_stat_mtime(resolved_p)
+        if matched_paths_out is not None:
+            matched_paths_out.append(str(resolved_p))
+        mt = float(st.st_mtime) if st.st_mtime > 100_000_000 else None
         if mt is not None and (best_mtime is None or mt > best_mtime):
             best_mtime = mt
     return best_mtime
@@ -402,16 +828,28 @@ def _safe_json_loads(raw: Any, default: Any) -> Any:
 def _scan_task_markdown_files(
     tasks_dir: Path,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, float], Dict[str, Dict[str, Any]]]:
-    """Read-only scan of `tasks/*.md` (open) and `tasks/done/*.md` (archived slug -> mtime & brief)."""
+    """Read-only scan of `tasks/*.md` (open) and `tasks/done/*.md` (archived slug -> mtime & brief).
+
+    Cached by lightweight `os.scandir` `(name, mtime_ns, size)` signatures so unchanged task
+    markdown files are not re-read and re-parsed from disk on every SSE tick.
+    """
+    if not tasks_dir.is_dir():
+        return [], {}, {}
+
+    open_sig = _dir_md_signature(tasks_dir)
+    done_dir = tasks_dir / "done"
+    done_sig = _dir_md_signature(done_dir) if done_dir.is_dir() else (0, ())
+    cache_key = (str(tasks_dir), open_sig, done_sig)
+    with _TASK_MD_LOCK:
+        cached = _TASK_MD_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
     open_tasks: List[Dict[str, Any]] = []
     done_topics_mtime: Dict[str, float] = {}
     done_tasks_brief: Dict[str, Dict[str, Any]] = {}
 
-    if not tasks_dir.is_dir():
-        return open_tasks, done_topics_mtime, done_tasks_brief
-
     # Scan done/ titles, slugs, mtimes & brief notebook metadata so archived topics also open rich notebooks
-    done_dir = tasks_dir / "done"
     if done_dir.is_dir():
         for md in sorted(done_dir.glob("*.md")):
             try:
@@ -557,7 +995,12 @@ def _scan_task_markdown_files(
             }
         )
 
-    return open_tasks, done_topics_mtime, done_tasks_brief
+    result = (open_tasks, done_topics_mtime, done_tasks_brief)
+    with _TASK_MD_LOCK:
+        if len(_TASK_MD_CACHE) >= _TASK_MD_CACHE_MAX:
+            _TASK_MD_CACHE.clear()
+        _TASK_MD_CACHE[cache_key] = result
+    return result
 
 
 def _split_camel_tokens(s: str) -> Set[str]:
@@ -692,9 +1135,24 @@ def _alias_in_line(alias: str, line: str, line_low: str) -> bool:
     """Match an alias in a line with word-boundary protection for pure ASCII aliases."""
     if not alias:
         return False
-    if re.fullmatch(r"[A-Za-z0-9_.-]+", alias):
-        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(alias)}(?![A-Za-z0-9_])", line, re.I))
-    return alias.lower() in line_low
+    alias_low = alias.lower()
+    if alias_low not in line_low:
+        return False
+    if _ASCII_ALIAS_RE.match(alias):
+        alen = len(alias_low)
+        llen = len(line_low)
+        start = 0
+        while True:
+            idx = line_low.find(alias_low, start)
+            if idx < 0:
+                return False
+            before_ok = (idx == 0) or (line_low[idx - 1] not in _ALIAS_BOUNDARY_CHARS)
+            end = idx + alen
+            after_ok = (end >= llen) or (line_low[end] not in _ALIAS_BOUNDARY_CHARS)
+            if before_ok and after_ok:
+                return True
+            start = idx + 1
+    return True
 
 
 def _has_adjacent_dep_cue(line: str, alias: str) -> bool:
@@ -949,16 +1407,206 @@ def _extract_dependency_edges(
     return final_reasons
 
 
+def _worker_mention_pattern(worker_name: str) -> re.Pattern[str]:
+    """Exact word-boundary / backtick mention matcher for a worker name."""
+    return re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(worker_name)}(?![A-Za-z0-9_-])")
+
+
+def _has_exact_worker_mention(text: str, worker_name: str) -> bool:
+    """Zero-regex exact word-boundary check equivalent to `_worker_mention_pattern`."""
+    if not text or not worker_name:
+        return False
+    wlen = len(worker_name)
+    tlen = len(text)
+    start = 0
+    while True:
+        idx = text.find(worker_name, start)
+        if idx < 0:
+            return False
+        before_ok = (idx == 0) or (text[idx - 1] not in _WORD_BOUNDARY_CHARS)
+        end = idx + wlen
+        after_ok = (end >= tlen) or (text[end] not in _WORD_BOUNDARY_CHARS)
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
+def clear_collector_caches() -> None:
+    """Clear in-process read-only caches (helper for deterministic testing)."""
+    with _UNTOPICKED_BIND_LOCK:
+        _UNTOPICKED_BIND_CACHE.clear()
+    with _TASK_MD_LOCK:
+        _TASK_MD_CACHE.clear()
+    with _PARSE_CACHE_LOCK:
+        _WORKER_PARSE_CACHE.clear()
+        _TIMER_PARSE_CACHE.clear()
+        _CARD_SCAN_CACHE.clear()
+
+
+def _bind_untopicked_workers_from_messages(
+    raw_workers: List[Dict[str, Any]],
+    worker_to_topic: Dict[str, str],
+    recent_topic_messages: List[Tuple[str, str]],
+    *,
+    cutoff_ts: float,
+    conn: Optional[sqlite3.Connection] = None,
+    entry_cols: Optional[Set[str]] = None,
+    db_path: Optional[Path] = None,
+    cache_ttl_sec: float = _UNTOPICKED_BIND_TTL_SEC,
+    cache_stats: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """Deterministic read-only fallback binding empty-topic workers to their mentioning topic.
+
+    1. Primary match is untouched: workers with non-empty `topic` are never modified.
+    2. Fast-path short-circuit & caching:
+       - If NO eligible worker has empty `topic`, returns immediately (0 SQL, 0 scans).
+       - Caches bindings keyed by `(db_path, db_mtime_ns, db_size, wal_mtime_ns, wal_size,
+         tuple(sorted_empty_worker_names))` with TTL (`cache_ttl_sec`, default 5s).
+       - If NO active (`state == 'flying'`) worker has empty `topic == ''`, executes ZERO SQL
+         queries and ZERO regex scans (in-memory exact substring check only for recent finished
+         workers so notebook history stays intact, then cached).
+    3. When active (`flying`) empty-topic workers DO exist and miss cache, scans
+       `recent_topic_messages` (newest first) and falls back to bounded read-only SQL `entries`
+       lookup for any still-unbound active worker (e.g. dispatched >320 entries ago).
+    """
+    unbound: Dict[str, List[Dict[str, Any]]] = {}
+    active_empty_names: Set[str] = set()
+    for w in raw_workers:
+        wname = str(w.get("name") or "").strip()
+        if not wname or str(w.get("topic") or "").strip():
+            continue
+        is_flying = w.get("state") == "flying"
+        if is_flying or float(w.get("_created_ts") or 0.0) >= cutoff_ts:
+            unbound.setdefault(wname, []).append(w)
+            if is_flying:
+                active_empty_names.add(wname)
+
+    if cache_stats is not None:
+        cache_stats.setdefault("cache_hit", False)
+        cache_stats.setdefault("sql_queries", 0)
+        cache_stats.setdefault("regex_scans", 0)
+        cache_stats.setdefault("active_empty_count", len(active_empty_names))
+
+    if not unbound:
+        return {}
+
+    sorted_names = tuple(sorted(unbound.keys()))
+    cache_key: Optional[Tuple[Any, ...]] = None
+    now_m = time.monotonic()
+    if db_path is not None and cache_ttl_sec > 0:
+        db_mt, db_sz, wal_mt, wal_sz = db_wal_signature(db_path)
+        cache_key = (str(db_path), db_mt, db_sz, wal_mt, wal_sz, sorted_names)
+        with _UNTOPICKED_BIND_LOCK:
+            entry = _UNTOPICKED_BIND_CACHE.get(cache_key)
+            if entry is not None and (now_m - entry[0]) <= cache_ttl_sec:
+                cached_inferred = dict(entry[1])
+                if cache_stats is not None:
+                    cache_stats["cache_hit"] = True
+                for wname, etopic in cached_inferred.items():
+                    worker_to_topic[wname] = etopic
+                    for w in unbound.get(wname, ()):
+                        w["topic"] = etopic
+                return cached_inferred
+
+    inferred: Dict[str, str] = {}
+    remaining = set(unbound.keys())
+
+    # Pass A: Zero-regex exact word-boundary scan over in-memory recent topic messages (newest first)
+    for etopic, msg_text in recent_topic_messages:
+        if not remaining:
+            break
+        if not etopic or not msg_text:
+            continue
+        matched_here: List[str] = []
+        for wname in remaining:
+            if wname in msg_text and _has_exact_worker_mention(msg_text, wname):
+                inferred[wname] = etopic
+                matched_here.append(wname)
+        for wname in matched_here:
+            remaining.discard(wname)
+
+    # Pass B: Bounded read-only SQL fallback strictly ONLY for still-unbound active (`flying`) workers.
+    # If NO active (`working`/`flying`) worker has empty topic == "", execute ZERO SQL queries.
+    remaining_active = remaining & active_empty_names
+    if remaining_active and conn is not None and entry_cols and {"data", "at"}.issubset(entry_cols):
+        topic_col = "topic" if "topic" in entry_cols else "''"
+        order_col = "n" if "n" in entry_cols else "at"
+        ordered_rem = sorted(
+            remaining_active,
+            key=lambda wn: (
+                -max((float(w.get("_created_ts") or 0.0) for w in unbound[wn]), default=0.0),
+                wn,
+            ),
+        )[:24]
+        for wname in ordered_rem:
+            min_created = min((float(w.get("_created_ts") or 0.0) for w in unbound[wname]), default=0.0)
+            if min_created > 0:
+                min_at = int(min(cutoff_ts, min_created - 86400.0))
+            else:
+                min_at = 0
+            escaped_like = (
+                wname.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            like_pat = f"%{escaped_like}%"
+            try:
+                if cache_stats is not None:
+                    cache_stats["sql_queries"] = int(cache_stats.get("sql_queries", 0)) + 1
+                rows = conn.execute(
+                    f"SELECT {topic_col}, data FROM entries "
+                    f"WHERE at >= ? AND data LIKE ? ESCAPE '\\' "
+                    f"ORDER BY {order_col} DESC LIMIT 50",
+                    (min_at, like_pat),
+                )
+            except sqlite3.Error:
+                continue
+            for topic_val, data_s in rows:
+                d = _safe_json_loads(data_s, {})
+                if not isinstance(d, dict):
+                    continue
+                role = str(d.get("role") or "").strip().lower()
+                if role == "event":
+                    continue
+                etopic = str(topic_val or d.get("topic") or "").strip()
+                if not etopic:
+                    continue
+                msg_text = str(d.get("text") or "")
+                if msg_text and wname in msg_text and _has_exact_worker_mention(msg_text, wname):
+                    inferred[wname] = etopic
+                    break
+
+    if cache_key is not None:
+        with _UNTOPICKED_BIND_LOCK:
+            if len(_UNTOPICKED_BIND_CACHE) >= _UNTOPICKED_BIND_CACHE_MAX:
+                _UNTOPICKED_BIND_CACHE.clear()
+            _UNTOPICKED_BIND_CACHE[cache_key] = (now_m, dict(inferred))
+
+    for wname, etopic in inferred.items():
+        worker_to_topic[wname] = etopic
+        for w in unbound[wname]:
+            w["topic"] = etopic
+
+    return inferred
+
+
 def collect_snapshot(
     collie_dir: Optional[Path] = None,
     *,
     now_ts: Optional[float] = None,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     max_traces: int = MAX_TRACES,
+    color_registry: Optional[Dict[str, int]] = None,
+    dedupe_active_collisions: bool = False,
+    reassigned_keys_out: Optional[Set[str]] = None,
+    worker_probe_paths_out: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Collect a strictly read-only telemetry snapshot from `${COLLIE_DIR}`."""
     now = float(now_ts if now_ts is not None else time.time())
+    local_tz = _dt.datetime.now().astimezone().tzinfo or _dt.timezone.utc
     cdir = get_collie_dir(collie_dir)
+    try:
+        cdir_root: Optional[Path] = cdir.resolve()
+    except OSError:
+        cdir_root = None
     db_path = cdir / "herd.db"
     tasks_dir = cdir / "router" / "memory" / "tasks"
 
@@ -986,6 +1634,7 @@ def collect_snapshot(
     pending_cards_by_topic: Dict[str, List[Dict[str, Any]]] = {}
     recent_topics_meta: Dict[str, Dict[str, Any]] = {}
     recent_events_by_topic: Dict[str, List[Dict[str, Any]]] = {}
+    recent_entry_ids_by_topic: Dict[str, List[str]] = {}
     entry_dep_lines_by_topic: Dict[str, List[str]] = {}
     latest_entry_id_by_topic: Dict[str, str] = {}
     recent_main_topics: Set[str] = set()
@@ -1241,7 +1890,7 @@ def collect_snapshot(
                             traces.append(
                                 {
                                     "id": tid_s,
-                                    "at": _format_iso_local(ts_val),
+                                    "at": _format_iso_local(ts_val, local_tz),
                                     "ts": int(ts_val),
                                     "kind": "timer" if src == "timer" else "worker",
                                     "level": level,
@@ -1321,64 +1970,125 @@ def collect_snapshot(
                                     }
                                 )
 
-            # 4) Read workers
+            # 4) Read workers with exact-string parse cache (zero json.loads/_parse_iso_ts on unchanged rows)
+            db_cache_ns = str(db_path)
             if "workers" in tables:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(workers)")}
                 if {"name", "created_at", "data"}.issubset(cols):
                     label_col = "label" if "label" in cols else "''"
                     for wname, created_at_col, label_col_val, data_s in conn.execute(
-                        f"SELECT name, created_at, {label_col}, data FROM workers ORDER BY created_at DESC"
+                        f"SELECT name, created_at, {label_col}, data FROM workers"
                     ):
-                        d = _safe_json_loads(data_s, {})
-                        if not isinstance(d, dict):
+                        if not isinstance(data_s, str) or not data_s:
                             continue
-                        name = str(d.get("name") or wname or "").strip()
-                        if not name:
-                            continue
-                        status_raw = str(d.get("status") or "").strip().lower()
-                        ended = bool(d.get("ended"))
-                        stopped = bool(d.get("stopped"))
-                        kind = str(d.get("kind") or "unknown").strip()
-                        topic = str(d.get("topic") or "").strip()
-                        label = redact_text(d.get("label") or label_col_val or name, max_len=110)
-                        machine = str(d.get("machine") or "hub").strip() or "hub"
-                        machine_label = (
-                            machine_aliases.get(machine, "")
-                            if machine.lower() != "hub"
-                            else ""
-                        )
-                        pane_id = str(d.get("pane_id") or "").strip()
+                        wkey_cache = (db_cache_ns, str(wname or ""))
+                        parsed_w: Optional[Tuple[Any, ...]] = None
+                        with _PARSE_CACHE_LOCK:
+                            hit_w = _WORKER_PARSE_CACHE.get(wkey_cache)
+                            if hit_w is not None and hit_w[0] == label_col_val and hit_w[1] == data_s:
+                                parsed_w = hit_w[2]
 
-                        created_ts = _parse_iso_ts(d.get("created_at")) or float(created_at_col or 0)
-                        report_ts = _parse_iso_ts(d.get("report_at"))
-                        idle_ts = _parse_iso_ts(d.get("idle_since"))
-                        trig_ts = worker_latest_event_ts.get(name)
-                        pane_done_ts = done_since_panes.get(pane_id) if pane_id else None
+                        if parsed_w is None:
+                            d = _safe_json_loads(data_s, {})
+                            if not isinstance(d, dict):
+                                continue
+                            name = str(d.get("name") or wname or "").strip()
+                            if not name:
+                                continue
+                            status_raw = str(d.get("status") or "").strip().lower()
+                            ended = bool(d.get("ended"))
+                            stopped = bool(d.get("stopped"))
+                            topic = str(d.get("topic") or "").strip()
+                            raw_last_error = d.get("last_error") or ""
+                            raw_last_report = d.get("last_report") or ""
+                            if status_raw in LIVE_WORKER_STATUSES and not ended and not stopped:
+                                bee_state = "flying"
+                                norm_status = status_raw
+                            elif status_raw in LOST_WORKER_STATUSES:
+                                bee_state = "lost"
+                                norm_status = "failed"
+                            elif (
+                                status_raw != "done"
+                                and raw_last_error
+                                and not raw_last_report
+                                and redact_text(raw_last_error, max_len=120)
+                            ):
+                                bee_state = "lost"
+                                norm_status = status_raw or "failed"
+                            else:
+                                bee_state = "home"
+                                norm_status = status_raw or "done"
+
+                            created_col_f = float(created_at_col or 0)
+                            created_ts = (
+                                created_col_f
+                                if created_col_f > 100_000_000
+                                else (_parse_iso_ts(d.get("created_at")) or created_col_f)
+                            )
+                            report_ts = _parse_iso_ts(d.get("report_at"))
+                            idle_ts = _parse_iso_ts(d.get("idle_since"))
+                            pane_id = str(d.get("pane_id") or "").strip()
+                            kind = str(d.get("kind") or "unknown").strip()
+                            machine = str(d.get("machine") or "hub").strip() or "hub"
+                            run_meta = d.get("run") if isinstance(d.get("run"), list) else []
+                            model_hint = str(run_meta[0]).strip() if len(run_meta) >= 1 and run_meta[0] else ""
+                            session_val = str(d.get("session") or d.get("session_id") or "").strip()
+                            raw_label = d.get("label") or label_col_val or name
+                            parsed_w = (
+                                name,
+                                norm_status,
+                                bee_state,
+                                topic,
+                                created_ts,
+                                report_ts,
+                                idle_ts,
+                                pane_id,
+                                kind,
+                                machine,
+                                model_hint,
+                                session_val,
+                                raw_label,
+                                raw_last_error,
+                                raw_last_report,
+                            )
+                            with _PARSE_CACHE_LOCK:
+                                if len(_WORKER_PARSE_CACHE) >= _WORKER_PARSE_CACHE_MAX:
+                                    _WORKER_PARSE_CACHE.clear()
+                                _WORKER_PARSE_CACHE[wkey_cache] = (label_col_val, data_s, parsed_w)
+
+                        (
+                            name,
+                            norm_status,
+                            bee_state,
+                            topic,
+                            created_ts,
+                            report_ts,
+                            idle_ts,
+                            pane_id,
+                            kind,
+                            machine,
+                            model_hint,
+                            session_val,
+                            raw_label,
+                            raw_last_error,
+                            raw_last_report,
+                        ) = parsed_w
 
                         if topic:
                             worker_to_topic[name] = topic
 
-                        # Determine flying / lost / home
-                        last_error = redact_text(d.get("last_error") or "", max_len=120)
-                        last_report = _first_meaningful_line(d.get("last_report") or "", max_len=120)
-
-                        if status_raw in LIVE_WORKER_STATUSES and not ended and not stopped:
-                            bee_state = "flying"
-                            norm_status = status_raw
-                        elif status_raw in LOST_WORKER_STATUSES:
-                            bee_state = "lost"
-                            norm_status = "failed"
-                        elif last_error and not last_report and status_raw != "done":
-                            bee_state = "lost"
-                            norm_status = status_raw or "failed"
-                        else:
-                            bee_state = "home"
-                            norm_status = status_raw or "done"
+                        trig_ts = worker_latest_event_ts.get(name)
+                        pane_done_ts = done_since_panes.get(pane_id) if pane_id else None
 
                         # Compute elapsed & heartbeat age
                         if bee_state == "flying":
                             elapsed_sec = max(0, int(now - created_ts)) if created_ts > 0 else 0
-                            fs_mtime = _probe_worker_activity_mtime(cdir, d)
+                            fs_mtime = _probe_worker_activity_mtime(
+                                cdir,
+                                {"session": session_val, "pane_id": pane_id, "kind": kind},
+                                cdir_root=cdir_root,
+                                matched_paths_out=worker_probe_paths_out,
+                            )
                             latest_hb = max(
                                 [
                                     t
@@ -1398,15 +2108,35 @@ def collect_snapshot(
                             heartbeat_age_sec = max(0, int(now - end_ref)) if end_ref > 0 else 0
                             end_ts_val = end_ref
 
-                        phase_snippet = (
-                            last_error
-                            or last_report
-                            or worker_latest_snippet.get(name)
-                            or label
-                        )
+                        # Old historical non-flying workers outside lookback window only need topic timestamp tracking
+                        if bee_state != "flying" and created_ts < cutoff_ts and end_ts_val < cutoff_ts:
+                            if topic:
+                                raw_workers.append(
+                                    {
+                                        "name": name,
+                                        "kind": "",
+                                        "status": norm_status,
+                                        "state": bee_state,
+                                        "topic": topic,
+                                        "label": "",
+                                        "machine": "hub",
+                                        "machine_label": "",
+                                        "model": "",
+                                        "elapsed_sec": elapsed_sec,
+                                        "heartbeat_age_sec": heartbeat_age_sec,
+                                        "phase_snippet": "",
+                                        "_created_ts": created_ts,
+                                        "_end_ts": end_ts_val,
+                                        "_historical_only": True,
+                                    }
+                                )
+                            continue
 
-                        run_meta = d.get("run") if isinstance(d.get("run"), list) else []
-                        model_hint = str(run_meta[0]).strip() if len(run_meta) >= 1 and run_meta[0] else ""
+                        machine_label = (
+                            machine_aliases.get(machine, "")
+                            if machine.lower() != "hub"
+                            else ""
+                        )
 
                         raw_workers.append(
                             {
@@ -1415,80 +2145,129 @@ def collect_snapshot(
                                 "status": norm_status,
                                 "state": bee_state,
                                 "topic": topic,
-                                "label": label,
+                                "label": "",
                                 "machine": machine,
                                 "machine_label": machine_label,
                                 "model": model_hint,
                                 "elapsed_sec": elapsed_sec,
                                 "heartbeat_age_sec": heartbeat_age_sec,
-                                "phase_snippet": redact_text(phase_snippet, max_len=120),
+                                "phase_snippet": "",
                                 "_created_ts": created_ts,
                                 "_end_ts": end_ts_val,
+                                "_raw_label": raw_label,
+                                "_raw_error": raw_last_error,
+                                "_raw_report": raw_last_report,
+                                "_text_materialized": False,
                             }
                         )
 
-            # 5) Read timers
+            # 5) Read timers with exact-string parse cache
             if "timers" in tables:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(timers)")}
                 if {"id", "data"}.issubset(cols):
                     for tid, data_s in conn.execute("SELECT id, data FROM timers"):
-                        d = _safe_json_loads(data_s, {})
-                        if not isinstance(d, dict):
+                        if not isinstance(data_s, str) or not data_s:
                             continue
-                        timer_id = str(d.get("id") or tid or "").strip()
-                        topic = str(d.get("topic") or "").strip()
+                        tkey_cache = (db_cache_ns, str(tid or ""))
+                        parsed_tm: Optional[Tuple[Any, ...]] = None
+                        with _PARSE_CACHE_LOCK:
+                            hit_tm = _TIMER_PARSE_CACHE.get(tkey_cache)
+                            if hit_tm is not None and hit_tm[0] == data_s:
+                                parsed_tm = hit_tm[1]
+
+                        if parsed_tm is None:
+                            d = _safe_json_loads(data_s, {})
+                            if not isinstance(d, dict):
+                                continue
+                            timer_id = str(d.get("id") or tid or "").strip()
+                            topic = str(d.get("topic") or "").strip()
+                            runs_raw = d.get("runs") if isinstance(d.get("runs"), list) else []
+                            runs_parsed: List[Tuple[float, str, str, str]] = []
+                            for r in runs_raw[-2:]:
+                                if not isinstance(r, dict):
+                                    continue
+                                fts = _parse_iso_ts(r.get("fired_at") or r.get("ended_at"))
+                                if fts:
+                                    r_st = str(r.get("status") or "fired").lower()
+                                    runs_parsed.append(
+                                        (
+                                            fts,
+                                            str(r.get("trigger_id") or f"{timer_id}:{int(fts)}"),
+                                            "error" if "error" in r_st or "fail" in r_st else "info",
+                                            str(r.get("summary") or d.get("text") or f"timer {timer_id} fired"),
+                                        )
+                                    )
+                            enabled_flag = bool(d.get("enabled"))
+                            once_flag = bool(d.get("once"))
+                            spec_str = str(d.get("spec") or "").strip()
+                            next_ts = _parse_iso_ts(str(d.get("next_run") or "").strip()) if enabled_flag else None
+                            text_redacted = redact_text(d.get("text") or "", max_len=120) if enabled_flag else ""
+                            parsed_tm = (
+                                timer_id,
+                                topic,
+                                tuple(runs_parsed),
+                                enabled_flag,
+                                once_flag,
+                                spec_str,
+                                next_ts,
+                                text_redacted,
+                            )
+                            with _PARSE_CACHE_LOCK:
+                                if len(_TIMER_PARSE_CACHE) >= _TIMER_PARSE_CACHE_MAX:
+                                    _TIMER_PARSE_CACHE.clear()
+                                _TIMER_PARSE_CACHE[tkey_cache] = (data_s, parsed_tm)
+
+                        (
+                            timer_id,
+                            topic,
+                            runs_parsed_t,
+                            enabled_flag,
+                            once_flag,
+                            spec_str,
+                            next_ts,
+                            text_redacted,
+                        ) = parsed_tm
+
                         if topic and timer_id:
                             timer_to_topic[timer_id] = topic
 
                         # Record recent timer runs into traces
-                        runs = d.get("runs") if isinstance(d.get("runs"), list) else []
-                        for r in runs[-2:]:
-                            if not isinstance(r, dict):
-                                continue
-                            fts = _parse_iso_ts(r.get("fired_at") or r.get("ended_at"))
-                            if fts and fts >= cutoff_ts:
-                                r_sum = _first_meaningful_line(
-                                    r.get("summary") or d.get("text") or f"timer {timer_id} fired",
-                                    max_len=120,
-                                )
-                                r_st = str(r.get("status") or "fired").lower()
+                        for fts, r_tid, r_lvl, r_raw_sum in runs_parsed_t:
+                            if fts >= cutoff_ts:
+                                r_sum = _first_meaningful_line(r_raw_sum, max_len=120)
                                 traces.append(
                                     {
-                                        "id": str(r.get("trigger_id") or f"{timer_id}:{int(fts)}"),
-                                        "at": _format_iso_local(fts),
+                                        "id": r_tid,
+                                        "at": _format_iso_local(fts, local_tz),
                                         "ts": int(fts),
                                         "kind": "timer",
-                                        "level": "error" if "error" in r_st or "fail" in r_st else "info",
+                                        "level": r_lvl,
                                         "topic": topic,
                                         "actor": timer_id,
                                         "summary": f"[{timer_id}] {r_sum}",
                                     }
                                 )
 
-                        if not d.get("enabled"):
+                        if not enabled_flag:
                             continue
                         # Skip internal builtin system routines without topic or valid next_run
                         if timer_id.startswith("builtin:") and not topic:
                             continue
-                        next_run_raw = str(d.get("next_run") or "").strip()
-                        next_ts = _parse_iso_ts(next_run_raw)
                         if next_ts is None and not topic:
                             continue
-                        next_run_iso = _format_iso_local(next_ts) if next_ts is not None else ""
-                        local_tz_tm = _dt.datetime.now().astimezone().tzinfo or _dt.timezone.utc
+                        next_run_iso = _format_iso_local(next_ts, local_tz) if next_ts is not None else ""
                         next_time_hm = (
-                            _dt.datetime.fromtimestamp(next_ts, tz=local_tz_tm).strftime("%H:%M")
+                            _dt.datetime.fromtimestamp(next_ts, tz=local_tz).strftime("%H:%M")
                             if next_ts is not None
                             else ""
                         )
                         countdown_sec = max(0, int(next_ts - now)) if next_ts is not None else 0
-                        spec_str = str(d.get("spec") or "").strip()
                         timer_obj = {
                             "id": timer_id,
                             "next_run": next_run_iso,
                             "next_time_hm": next_time_hm,
                             "spec": spec_str,
-                            "text": redact_text(d.get("text") or "", max_len=120),
+                            "text": text_redacted,
                             "topic": topic,
                             "countdown_sec": countdown_sec,
                             "_next_ts": next_ts,
@@ -1496,12 +2275,14 @@ def collect_snapshot(
                         active_timers.append(timer_obj)
                         if topic:
                             timers_by_topic.setdefault(topic, []).append(timer_obj)
-                            if next_ts is not None and (bool(d.get("once")) or _is_one_shot_timer_spec(spec_str)):
+                            if next_ts is not None and (once_flag or _is_one_shot_timer_spec(spec_str)):
                                 waiting_timer_topics.add(topic)
 
             # 6) Read entries for pending approval cards, recent topics, and event traces
+            entry_cols: Set[str] = set()
             if "entries" in tables:
-                cols = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+                entry_cols = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+                cols = entry_cols
                 if {"id", "at", "data"}.issubset(cols):
                     topic_col = "topic" if "topic" in cols else "''"
                     order_col = "n" if "n" in cols else "at"
@@ -1528,9 +2309,11 @@ def collect_snapshot(
                     if "thread" in cols:
                         has_thread_col = True
                         if "topic" in cols:
+                            # Use `+thread` so SQLite prefers the `entries_at` index on 24h window
+                            # instead of scanning all historical `chat:main` entries.
                             for topic_val, max_at in conn.execute(
                                 "SELECT topic, MAX(at) FROM entries "
-                                "WHERE thread = 'chat:main' AND at >= ? "
+                                "WHERE +thread = 'chat:main' AND at >= ? "
                                 "AND topic IS NOT NULL AND topic != '' "
                                 "GROUP BY topic",
                                 (unarchived_cutoff,),
@@ -1609,6 +2392,10 @@ def collect_snapshot(
                                 continue
                             if etopic not in latest_entry_id_by_topic and eid_s:
                                 latest_entry_id_by_topic[etopic] = eid_s
+                            if eid_s:
+                                eids_u = recent_entry_ids_by_topic.setdefault(etopic, [])
+                                if len(eids_u) < 16 and eid_s not in eids_u:
+                                    eids_u.append(eid_s)
                             ets_val = _parse_iso_ts(d.get("at")) or eat_val
                             meta = recent_topics_meta.setdefault(etopic, {"entry_count": 0, "last_at": ets_val})
                             if ets_val > meta["last_at"]:
@@ -1628,40 +2415,119 @@ def collect_snapshot(
                                 unread_decided.add(etopic)
                                 unread_topics.add(etopic)
 
-                    # 6b) Scan option entries & kv.pending_ids (including check:true ack cards) for open待拍板 items
+                    # 6b) Scan option entries & kv.pending_ids (incremental watermark avoids re-scanning 30d closed cards)
                     card_cutoff = int(now - 30 * 86400)
-                    card_rows: List[Tuple[Any, Any, Any, Any]] = list(
-                        conn.execute(
-                            f"SELECT id, at, {topic_col}, data FROM entries "
-                            f"WHERE (at >= ? AND data LIKE '%\"options\"%') "
-                            f"ORDER BY {order_col} DESC LIMIT 500",
-                            (card_cutoff,),
-                        )
-                    )
-                    seen_card_eids: Set[str] = {str(r[0]) for r in card_rows}
-                    extra_pending = sorted(pid for pid in pending_ids if pid not in seen_card_eids and pid not in dismissed)
-                    if extra_pending:
-                        chunk_size = 400
-                        for start in range(0, len(extra_pending), chunk_size):
-                            chunk = extra_pending[start : start + chunk_size]
-                            placeholders = ",".join("?" for _ in chunk)
-                            for row in conn.execute(
-                                f"SELECT id, at, {topic_col}, data FROM entries WHERE id IN ({placeholders})",
-                                chunk,
+                    card_cache_key = _db_file_identity(db_path)
+                    card_rows: List[Tuple[Any, Any, Any, Any]] = []
+                    used_incremental_cards = False
+                    cur_entries_max_n = 0
+                    cur_entries_cnt = 0
+                    if "n" in cols:
+                        row_meta_e = conn.execute(
+                            "SELECT COALESCE(MAX(n), 0), COUNT(*) FROM entries"
+                        ).fetchone()
+                        if row_meta_e:
+                            cur_entries_max_n = int(row_meta_e[0] or 0)
+                            cur_entries_cnt = int(row_meta_e[1] or 0)
+                        with _PARSE_CACHE_LOCK:
+                            cached_card_state = _CARD_SCAN_CACHE.get(card_cache_key)
+                        if cached_card_state is not None:
+                            prev_max_n, prev_cnt, prev_cutoff, prev_open_eids = cached_card_state
+                            if (
+                                cur_entries_max_n >= prev_max_n
+                                and cur_entries_cnt >= prev_cnt
+                                and (cur_entries_max_n > prev_max_n or cur_entries_cnt == prev_cnt)
+                                and card_cutoff >= prev_cutoff
                             ):
-                                card_rows.append(row)
-                                seen_card_eids.add(str(row[0]))
+                                used_incremental_cards = True
+                                if cur_entries_max_n > prev_max_n:
+                                    card_rows.extend(
+                                        conn.execute(
+                                            f"SELECT id, at, {topic_col}, data FROM entries "
+                                            f"WHERE n > ? AND at >= ? AND data LIKE '%\"options\"%' "
+                                            f"ORDER BY n DESC LIMIT 500",
+                                            (prev_max_n, card_cutoff),
+                                        )
+                                    )
+                                seen_card_eids_inc: Set[str] = {str(r[0]) for r in card_rows}
+                                extra_pending_inc = sorted(
+                                    eid
+                                    for eid in pending_ids
+                                    if eid not in dismissed and eid not in seen_card_eids_inc
+                                )
+                                extra_prev_non_pending = sorted(
+                                    eid
+                                    for eid in prev_open_eids
+                                    if eid not in pending_ids
+                                    and eid not in dismissed
+                                    and eid not in seen_card_eids_inc
+                                )
+                                chunk_size = 400
+                                if extra_pending_inc:
+                                    for start in range(0, len(extra_pending_inc), chunk_size):
+                                        chunk = extra_pending_inc[start : start + chunk_size]
+                                        placeholders = ",".join("?" for _ in chunk)
+                                        for row in conn.execute(
+                                            f"SELECT id, at, {topic_col}, data FROM entries WHERE id IN ({placeholders})",
+                                            chunk,
+                                        ):
+                                            card_rows.append(row)
+                                            seen_card_eids_inc.add(str(row[0]))
+                                if extra_prev_non_pending:
+                                    for start in range(0, len(extra_prev_non_pending), chunk_size):
+                                        chunk = extra_prev_non_pending[start : start + chunk_size]
+                                        placeholders = ",".join("?" for _ in chunk)
+                                        for row in conn.execute(
+                                            f"SELECT id, at, {topic_col}, data FROM entries "
+                                            f"WHERE id IN ({placeholders}) AND at >= ?",
+                                            [*chunk, card_cutoff],
+                                        ):
+                                            card_rows.append(row)
+                                            seen_card_eids_inc.add(str(row[0]))
 
+                    if not used_incremental_cards:
+                        card_rows = list(
+                            conn.execute(
+                                f"SELECT id, at, {topic_col}, data FROM entries "
+                                f"WHERE (at >= ? AND data LIKE '%\"options\"%') "
+                                f"ORDER BY {order_col} DESC LIMIT 500",
+                                (card_cutoff,),
+                            )
+                        )
+                        seen_card_eids: Set[str] = {str(r[0]) for r in card_rows}
+                        extra_pending = sorted(pid for pid in pending_ids if pid not in seen_card_eids and pid not in dismissed)
+                        if extra_pending:
+                            chunk_size = 400
+                            for start in range(0, len(extra_pending), chunk_size):
+                                chunk = extra_pending[start : start + chunk_size]
+                                placeholders = ",".join("?" for _ in chunk)
+                                for row in conn.execute(
+                                    f"SELECT id, at, {topic_col}, data FROM entries WHERE id IN ({placeholders})",
+                                    chunk,
+                                ):
+                                    card_rows.append(row)
+                                    seen_card_eids.add(str(row[0]))
+
+                    open_card_eids_found: List[str] = []
                     for eid, at_sec, topic_val, data_s in card_rows:
                         eid_s = str(eid)
                         if eid_s in dismissed:
                             continue
+                        is_live_pending_id = eid_s in pending_ids
+                        if not is_live_pending_id and (at_sec is None or int(at_sec) < card_cutoff):
+                            continue
+                        tok_info = token_meta_by_entry.get(eid_s)
+                        if tok_info is not None:
+                            tok_st, tok_exp = tok_info
+                            if tok_st in CLOSED_TOKEN_STATUSES:
+                                continue
+                            if tok_exp > 0 and tok_exp < int(now):
+                                continue
                         d = _safe_json_loads(data_s, {})
                         if not isinstance(d, dict):
                             continue
                         opts = d.get("options")
                         has_opts = isinstance(opts, list) and len(opts) > 0
-                        is_live_pending_id = eid_s in pending_ids
                         if not has_opts and not is_live_pending_id:
                             continue
                         pick = d.get("pick")
@@ -1672,14 +2538,7 @@ def collect_snapshot(
                         elif pick:
                             continue
 
-                        tok_info = token_meta_by_entry.get(eid_s)
-                        if tok_info is not None:
-                            tok_st, tok_exp = tok_info
-                            if tok_st in CLOSED_TOKEN_STATUSES:
-                                continue
-                            if tok_exp > 0 and tok_exp < int(now):
-                                continue
-
+                        open_card_eids_found.append(eid_s)
                         etopic = str(topic_val or d.get("topic") or "").strip() or "未分组待拍板"
                         ets = _parse_iso_ts(d.get("at")) or float(at_sec or now)
                         summary = _first_meaningful_line(d.get("text") or "", max_len=120)
@@ -1703,7 +2562,7 @@ def collect_snapshot(
                         traces.append(
                             {
                                 "id": eid_s,
-                                "at": _format_iso_local(ets),
+                                "at": _format_iso_local(ets, local_tz),
                                 "ts": int(ets),
                                 "kind": "approval",
                                 "level": "warn",
@@ -1713,8 +2572,20 @@ def collect_snapshot(
                             }
                         )
 
+                    if "n" in cols and cur_entries_max_n > 0:
+                        with _PARSE_CACHE_LOCK:
+                            if len(_CARD_SCAN_CACHE) >= _CARD_SCAN_CACHE_MAX:
+                                _CARD_SCAN_CACHE.clear()
+                            _CARD_SCAN_CACHE[card_cache_key] = (
+                                cur_entries_max_n,
+                                cur_entries_cnt,
+                                card_cutoff,
+                                tuple(sorted(set(open_card_eids_found))),
+                            )
+
                     # 6c) Recent entries for live traces (event role) + topic notebook recent_events (redacted 1-line excerpts)
                     thread_col = "thread" if "thread" in cols else "''"
+                    recent_topic_messages: List[Tuple[str, str]] = []
                     for idx_row, (eid, at_sec, thread_val, topic_val, data_s) in enumerate(
                         conn.execute(
                             f"SELECT id, at, {thread_col}, {topic_col}, data FROM entries "
@@ -1726,49 +2597,69 @@ def collect_snapshot(
                         if not isinstance(d, dict):
                             continue
                         role = str(d.get("role") or "").strip().lower()
-                        ets = _parse_iso_ts(d.get("at")) or float(at_sec or now)
                         etopic = str(topic_val or d.get("topic") or "").strip()
                         eid_s = str(eid)
-                        summary = _first_meaningful_line(d.get("text") or "", max_len=120)
+                        raw_entry_txt = str(d.get("text") or "")
+
+                        need_ev = bool(
+                            etopic
+                            and role in ("event", "collie", "user")
+                            and len(recent_events_by_topic.get(etopic, ())) < 3
+                        )
+                        need_trace = idx_row < 120 and role == "event"
+                        summary = (
+                            _first_meaningful_line(raw_entry_txt, max_len=120)
+                            if (need_ev or need_trace) and raw_entry_txt
+                            else ""
+                        )
+                        ets = (
+                            (_parse_iso_ts(d.get("at")) or float(at_sec or now))
+                            if ((need_ev and summary) or (need_trace and summary))
+                            else float(at_sec or now)
+                        )
 
                         # Track newest entry_id, up to 3 redacted key excerpts, & dependency cue lines per topic
                         if etopic:
+                            if role != "event" and raw_entry_txt:
+                                recent_topic_messages.append((etopic, raw_entry_txt))
                             if etopic not in latest_entry_id_by_topic:
                                 latest_entry_id_by_topic[etopic] = eid_s
+                            if eid_s:
+                                eids_c = recent_entry_ids_by_topic.setdefault(etopic, [])
+                                if len(eids_c) < 16 and eid_s not in eids_c:
+                                    eids_c.append(eid_s)
                             if role in ("event", "collie", "user"):
-                                raw_entry_txt = str(d.get("text") or "")
-                                if raw_entry_txt and _ENTRY_DEP_CUE_RE.search(raw_entry_txt):
+                                if raw_entry_txt and _might_have_entry_dep_cue(raw_entry_txt) and _ENTRY_DEP_CUE_RE.search(raw_entry_txt):
                                     dep_bucket_lines = entry_dep_lines_by_topic.setdefault(etopic, [])
                                     if len(dep_bucket_lines) < 24:
                                         for raw_ln in raw_entry_txt.splitlines():
                                             if len(dep_bucket_lines) >= 24:
                                                 break
-                                            if _ENTRY_DEP_CUE_RE.search(raw_ln):
+                                            if _might_have_entry_dep_cue(raw_ln) and _ENTRY_DEP_CUE_RE.search(raw_ln):
                                                 cleaned_ln = redact_text(raw_ln, max_len=140)
                                                 if cleaned_ln and cleaned_ln not in dep_bucket_lines:
                                                     dep_bucket_lines.append(cleaned_ln)
-                            if summary and role in ("event", "collie", "user"):
-                                ev_list = recent_events_by_topic.setdefault(etopic, [])
-                                if len(ev_list) < 3:
-                                    ev_list.append(
-                                        {
-                                            "entry_id": eid_s,
-                                            "role": role,
-                                            "at": _format_iso_local(ets),
-                                            "age_sec": max(0, int(now - ets)),
-                                            "summary": redact_text(summary, max_len=110),
-                                        }
-                                    )
+                            if need_ev and summary:
+                                ev_sum = (summary[:109].rstrip() + "…") if len(summary) > 110 else summary
+                                recent_events_by_topic.setdefault(etopic, []).append(
+                                    {
+                                        "entry_id": eid_s,
+                                        "role": role,
+                                        "at": _format_iso_local(ets, local_tz),
+                                        "age_sec": max(0, int(now - ets)),
+                                        "summary": ev_sum,
+                                    }
+                                )
 
                         # Keep live traces strictly to `role == 'event'` (never dumping raw user chat into global traces)
-                        if idx_row < 120 and role == "event" and summary:
+                        if need_trace and summary:
                             low = summary.lower()
                             kind = "worker" if any(k in summary for k in ("派出", "已停止", "完成", "报告", "hub-", "mac-")) else "topic"
                             level = "error" if any(k in low for k in ("fail", "error", "异常", "超时", "失联")) else "info"
                             traces.append(
                                 {
                                     "id": eid_s,
-                                    "at": _format_iso_local(ets),
+                                    "at": _format_iso_local(ets, local_tz),
                                     "ts": int(ets),
                                     "kind": kind,
                                     "level": level,
@@ -1778,11 +2669,18 @@ def collect_snapshot(
                                 }
                             )
 
-            # 6d) Resolve in-flight / queued Router-busy triggers to topics (strict per-trigger reply match + anti-stale)
-            entry_cols: Set[str] = set()
-            if "entries" in tables:
-                entry_cols = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+                    # Fallback match for empty-topic workers via newest exact mention in topic messages
+                    _bind_untopicked_workers_from_messages(
+                        raw_workers,
+                        worker_to_topic,
+                        recent_topic_messages,
+                        cutoff_ts=cutoff_ts,
+                        conn=conn,
+                        entry_cols=cols,
+                        db_path=db_path,
+                    )
 
+            # 6d) Resolve in-flight / queued Router-busy triggers to topics (strict per-trigger reply match + anti-stale)
             if router_busy_candidates:
                 entry_topic_cache: Dict[str, str] = {}
                 thread_topic_cache: Dict[str, str] = {}
@@ -1992,37 +2890,38 @@ def collect_snapshot(
                 )
                 if missing_tracked_topics:
                     per_topic_limit = 16
-                    use_window_fn = sqlite3.sqlite_version_info >= (3, 25, 0)
+                    ord_tie = ", n DESC" if "n" in entry_cols else ""
 
-                    def _absorb_topic_entry_row(eid_v: Any, at_v: Any, topic_v: Any, data_v: Any) -> None:
+                    def _absorb_topic_entry_row(eid_v: Any, at_v: Any, topic_v: Any, data_v: Any) -> bool:
+                        """Absorb an entry row; return True when the topic already has 3 recent_events."""
                         tname_s = str(topic_v or "").strip()
                         if not tname_s:
-                            return
+                            return False
                         eid_str = str(eid_v or "")
                         if eid_str and tname_s not in latest_entry_id_by_topic:
                             latest_entry_id_by_topic[tname_s] = eid_str
                         ev_list = recent_events_by_topic.get(tname_s)
                         if ev_list is not None and len(ev_list) >= 3:
-                            return
+                            return True
                         d_obj = _safe_json_loads(data_v, {})
                         if not isinstance(d_obj, dict):
-                            return
+                            return False
                         role_s = str(d_obj.get("role") or "").strip().lower()
                         if role_s not in ("event", "collie", "user"):
-                            return
+                            return False
                         ets_val = _parse_iso_ts(d_obj.get("at")) or float(at_v or now)
                         raw_entry_txt = str(d_obj.get("text") or "")
-                        if raw_entry_txt and _ENTRY_DEP_CUE_RE.search(raw_entry_txt):
+                        if raw_entry_txt and _might_have_entry_dep_cue(raw_entry_txt) and _ENTRY_DEP_CUE_RE.search(raw_entry_txt):
                             dep_bucket_lines = entry_dep_lines_by_topic.setdefault(tname_s, [])
                             if len(dep_bucket_lines) < 24:
                                 for raw_ln in raw_entry_txt.splitlines():
                                     if len(dep_bucket_lines) >= 24:
                                         break
-                                    if _ENTRY_DEP_CUE_RE.search(raw_ln):
+                                    if _might_have_entry_dep_cue(raw_ln) and _ENTRY_DEP_CUE_RE.search(raw_ln):
                                         cleaned_ln = redact_text(raw_ln, max_len=140)
                                         if cleaned_ln and cleaned_ln not in dep_bucket_lines:
                                             dep_bucket_lines.append(cleaned_ln)
-                        summary_s = _first_meaningful_line(raw_entry_txt, max_len=120)
+                        summary_s = _first_meaningful_line(raw_entry_txt, max_len=110)
                         if summary_s:
                             target_evs = recent_events_by_topic.setdefault(tname_s, [])
                             if len(target_evs) < 3:
@@ -2030,36 +2929,25 @@ def collect_snapshot(
                                     {
                                         "entry_id": eid_str,
                                         "role": role_s,
-                                        "at": _format_iso_local(ets_val),
+                                        "at": _format_iso_local(ets_val, local_tz),
                                         "age_sec": max(0, int(now - ets_val)),
-                                        "summary": redact_text(summary_s, max_len=110),
+                                        "summary": summary_s,
                                     }
                                 )
+                            return len(target_evs) >= 3
+                        return False
 
-                    if use_window_fn:
-                        chunk_size = 400
-                        for start in range(0, len(missing_tracked_topics), chunk_size):
-                            chunk = missing_tracked_topics[start : start + chunk_size]
-                            placeholders = ",".join("?" for _ in chunk)
-                            for eid, at_sec, topic_val, data_s in conn.execute(
-                                f"SELECT id, at, topic, data FROM ("
-                                f"  SELECT id, at, topic, data, "
-                                f"         ROW_NUMBER() OVER (PARTITION BY topic ORDER BY {ord_col} DESC, id DESC) AS rn "
-                                f"  FROM entries "
-                                f"  WHERE topic IS NOT NULL AND topic IN ({placeholders})"
-                                f") sub WHERE rn <= ? ORDER BY topic, rn ASC",
-                                [*chunk, per_topic_limit],
-                            ):
-                                _absorb_topic_entry_row(eid, at_sec, topic_val, data_s)
-                    else:
-                        for tname_q in missing_tracked_topics:
-                            for eid, at_sec, topic_val, data_s in conn.execute(
-                                f"SELECT id, at, topic, data FROM entries "
-                                f"WHERE topic IS NOT NULL AND topic = ? "
-                                f"ORDER BY {ord_col} DESC, id DESC LIMIT ?",
-                                (tname_q, per_topic_limit),
-                            ):
-                                _absorb_topic_entry_row(eid, at_sec, topic_val, data_s)
+                    # Per-topic indexed probe leverages `entries_topic_at(topic, at)` and stops
+                    # immediately once 3 recent_events are collected for each missing topic.
+                    for tname_q in missing_tracked_topics:
+                        for eid, at_sec, topic_val, data_s in conn.execute(
+                            f"SELECT id, at, topic, data FROM entries "
+                            f"WHERE topic IS NOT NULL AND topic = ? "
+                            f"ORDER BY at DESC{ord_tie}, id DESC LIMIT ?",
+                            (tname_q, per_topic_limit),
+                        ):
+                            if _absorb_topic_entry_row(eid, at_sec, topic_val, data_s):
+                                break
         except (sqlite3.Error, OSError):
             db_degraded = True
         finally:
@@ -2110,11 +2998,29 @@ def collect_snapshot(
             key=lambda w: (_w_ord.get(w["state"], 9), -float(w.get("_created_ts") or 0.0), w["name"])
         )
 
+    # Helper to lazily redact worker label & phase_snippet ONLY for materialized workers
+    def _materialize_worker_text(w: Dict[str, Any]) -> Dict[str, Any]:
+        if w.get("_text_materialized") or w.get("_historical_only"):
+            return w
+        w_label = redact_text(w.get("_raw_label") or w.get("name") or "", max_len=110)
+        raw_err = w.get("_raw_error") or ""
+        last_err = redact_text(raw_err, max_len=120) if raw_err else ""
+        if last_err:
+            phase = last_err
+        else:
+            raw_rep = w.get("_raw_report") or ""
+            last_rep = _first_meaningful_line(raw_rep, max_len=120) if raw_rep else ""
+            phase = last_rep or worker_latest_snippet.get(w["name"]) or w_label
+        w["label"] = w_label
+        w["phase_snippet"] = phase
+        w["_text_materialized"] = True
+        return w
+
     # Build topic structures
     topics_map: Dict[str, Dict[str, Any]] = {}
     for tname in sorted(known_topics):
         t_cards = pending_cards_by_topic.get(tname, [])
-        t_flying = flying_workers_by_topic.get(tname, [])
+        t_flying = [_materialize_worker_text(w) for w in flying_workers_by_topic.get(tname, [])]
         t_router_busy = router_busy_by_topic.get(tname)
         t_timers = sorted(
             timers_by_topic.get(tname, []),
@@ -2429,6 +3335,16 @@ def collect_snapshot(
         pending_summary = str(t_cards[0].get("summary") or "") if t_cards else ""
         pending_entry_id = str(t_cards[0].get("entry_id") or "") if t_cards else ""
         latest_eid = latest_entry_id_by_topic.get(tname) or pending_entry_id
+        match_eids: List[str] = []
+        for cand_eid in [
+            latest_eid,
+            *[str(c.get("entry_id") or "") for c in t_cards],
+            *recent_entry_ids_by_topic.get(tname, []),
+        ]:
+            if cand_eid and cand_eid not in match_eids:
+                match_eids.append(cand_eid)
+                if len(match_eids) >= 20:
+                    break
 
         nb_workers = [
             {
@@ -2443,7 +3359,7 @@ def collect_snapshot(
                 "heartbeat_age_sec": w["heartbeat_age_sec"],
                 "phase_snippet": w["phase_snippet"],
             }
-            for w in recent_workers_by_topic.get(tname, [])[:5]
+            for w in (_materialize_worker_text(w) for w in recent_workers_by_topic.get(tname, [])[:5])
         ]
         nb_events = recent_events_by_topic.get(tname, [])[:3]
 
@@ -2477,6 +3393,7 @@ def collect_snapshot(
             "router_busy_elapsed_sec": int(tobj["router_busy_elapsed_sec"]),
             "last_at_ts": int(last_at_val) if last_at_val > 0 else 0,
             "latest_entry_id": latest_eid,
+            "match_entry_ids": match_eids,
             "waiting_reason": tobj["waiting_reason"],
             "depends_on": tobj["depends_on"],
             "depended_by": tobj["depended_by"],
@@ -2501,6 +3418,7 @@ def collect_snapshot(
     selected_workers = selected_workers[:MAX_RECENT_WORKERS]
     workers_out: List[Dict[str, Any]] = []
     for w in selected_workers:
+        _materialize_worker_text(w)
         if w["state"] == "flying":
             counts["workers_flying"] += 1
         workers_out.append(
@@ -2533,8 +3451,7 @@ def collect_snapshot(
         if len(traces_dedup) >= max_traces:
             break
 
-    # Build v0.9.6 real-time runtime pulse telemetry (running_tasks_count aligns live workers + active Router turns)
-    local_tz = _dt.datetime.now().astimezone().tzinfo or _dt.timezone.utc
+    # Build v0.10.0 real-time runtime pulse telemetry (running_tasks_count aligns live workers + active Router turns)
     local_day_start_ts = (
         _dt.datetime.fromtimestamp(now, tz=local_tz)
         .replace(hour=0, minute=0, second=0, microsecond=0)
@@ -2605,11 +3522,21 @@ def collect_snapshot(
         "completed_today_count": completed_today_count,
     }
 
+    # Assign immutable topic color indices (0..15) shared across left sidebar, right ribbons, and bottom capsules
+    resolved_colors, _ = resolve_immutable_topic_colors(
+        topics_out,
+        color_registry=color_registry,
+        lane_count=TOPIC_LANE_COUNT,
+        dedupe_active_collisions=dedupe_active_collisions,
+        reassigned_keys_out=reassigned_keys_out,
+    )
+
     snap_out: Dict[str, Any] = {
-        "generated_at": _format_iso_local(now),
+        "generated_at": _format_iso_local(now, local_tz),
         "counts": counts,
         "pulse": pulse,
         "topics": topics_out,
+        "topic_colors": resolved_colors,
         "workers": workers_out,
         "traces": traces_dedup,
         "version": __version__,
@@ -2640,6 +3567,7 @@ def snapshot_fingerprint(snapshot: Dict[str, Any]) -> str:
                 "topic": t.get("topic"),
                 "bucket": t.get("bucket"),
                 "state": t.get("state"),
+                "color_index": t.get("color_index"),
                 "pinned": bool(t.get("pinned")),
                 "unread": bool(t.get("unread")),
                 "pinned_by_active_dep": bool(t.get("pinned_by_active_dep")),

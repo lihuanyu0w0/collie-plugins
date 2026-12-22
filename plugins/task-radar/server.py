@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency transparent reverse proxy + read-only telemetry server for Collie `task-radar`.
+"""Zero-dependency transparent reverse proxy + read-only telemetry server for Collie `task-radar` (v0.10.0).
 
 Pure Python standard library only (`ThreadingHTTPServer`, runs cleanly under `python3 -I`).
 - Strictly binds to `127.0.0.1` (default port `17799`).
@@ -7,15 +7,17 @@ Pure Python standard library only (`ThreadingHTTPServer`, runs cleanly under `py
 - Local exclusive namespace `/_task_radar/*`:
   - `/_task_radar/health` (and `/_task_radar/api/health`)
   - `/_task_radar/api/snapshot`
-  - `/_task_radar/api/stream` (SSE 1.5s active push + 5s idle backoff)
+  - `/_task_radar/api/stream` (SSE 2.5s active push + 5s idle backoff)
   - `/_task_radar/sidebar.html`
   - `/_task_radar/static/*` (and `/_task_radar/<asset>` for relative sidebar assets)
 - Transparently reverse-proxies all other requests (HTTP + zero-buffered SSE + WebSocket/Upgrade)
   to `upstream_url` (default `"auto"`, automatically chaining with any verified running loopback
   Collie UI proxy plugin and falling back to `fallback_upstream_url` `http://127.0.0.1:7788`,
   with loop protection via `X-Task-Radar-Hop` and `X-Task-Radar-Origin`).
-- Injects a single `<script src="/_task_radar/static/inject.js" defer></script>` before `</body>`
-  ONLY on root HTML responses (`/` or `/index.html`, `200`, `text/html`, without `?native=1`).
+- Injects deferred sidebar & merged Topic Lanes assets (plus a tiny synchronous external
+  `proxy_prefix.js` before `<head>` and `<meta name="collie-plugin-proxy-prefix">` inside `<head>`
+  when `X-Forwarded-Prefix` is set — zero inline `<script>`) ONLY on root HTML responses
+  (`/` or `/index.html`, `200`, `text/html`, without `?native=1`).
 - Supports `--start-service`, `--stop-service`, `--restart-service`, and `--serve`
   with verified PID ownership and zero-residue clean shutdown.
 """
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import html as _html
 import http.client
 import json
 import mimetypes
@@ -52,9 +55,12 @@ if str(_SCRIPT_DIR) not in sys.path:
 import collector  # noqa: E402
 import runtime_probe  # noqa: E402
 
-__version__ = "0.9.6"
+__version__ = "0.10.0"
 PLUGIN_VERSION = __version__
 PLUGIN_ID = "task-radar"
+MERGED_PEER_PLUGIN_IDS = frozenset({"topic-lanes"})
+VALID_TINT_STRENGTHS = ("subtle", "balanced", "vivid")
+VALID_FOCUS_MODES = ("filter", "dim", "drawer")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 17799
 AUTO_UPSTREAM_VALUE = "auto"
@@ -76,18 +82,26 @@ _COLLIE_HUB_SHELL_PATTERNS = (
     re.compile(rb'id=["\']side-plugins["\']', re.IGNORECASE),
 )
 
-DEFAULT_ACTIVE_INTERVAL = 1.5
+DEFAULT_ACTIVE_INTERVAL = 2.5
 DEFAULT_IDLE_INTERVAL = 5.0
-DEFAULT_IDLE_AFTER_POLLS = 4
+DEFAULT_IDLE_AFTER_POLLS = 3
 DEFAULT_HEARTBEAT_SEC = 15.0
+DEFAULT_CACHE_TTL_SEC = 1.0
+DEFAULT_CACHE_UNCHANGED_TTL_SEC = 5.0
 DEFAULT_LOOKBACK_DAYS = 7
 
 INTERNAL_PREFIX = "/_task_radar"
 EXPECTED_PROXY_PREFIX = f"/plugins/{PLUGIN_ID}"
 STATIC_NO_STORE_CACHE_CONTROL = "no-store, no-cache, must-revalidate"
+PROXY_PREFIX_JS_BASE = "/_task_radar/static/proxy_prefix.js"
+PROXY_PREFIX_JS_SRC = f"{PROXY_PREFIX_JS_BASE}?v={PLUGIN_VERSION}"
 INJECT_SCRIPT_BASE = "/_task_radar/static/inject.js"
 INJECT_SCRIPT_SRC = f"{INJECT_SCRIPT_BASE}?v={PLUGIN_VERSION}"
 INJECT_TAG_BYTES = f'\n<script src="{INJECT_SCRIPT_SRC}" defer></script>\n'.encode("utf-8")
+TOPIC_LANES_CSS_BASE = "/_task_radar/static/topic-lanes.css"
+TOPIC_LANES_CSS_HREF = f"{TOPIC_LANES_CSS_BASE}?v={PLUGIN_VERSION}"
+TOPIC_LANES_JS_BASE = "/_task_radar/static/topic-lanes.js"
+TOPIC_LANES_JS_SRC = f"{TOPIC_LANES_JS_BASE}?v={PLUGIN_VERSION}"
 _SIDEBAR_ASSET_VERSION_RE = re.compile(
     rb'(\./(?:sidebar\.css|physics_engine\.js|sidebar\.js))(?:\?v=[^"\'\s<>]*)?'
 )
@@ -124,6 +138,7 @@ STRIP_FORWARD_HEADERS = frozenset(
 )
 
 HEAD_OPEN_RE = re.compile(rb"<head\b[^>]*>", re.IGNORECASE)
+HEAD_CLOSE_RE = re.compile(rb"</head\s*>", re.IGNORECASE)
 BODY_CLOSE_RE = re.compile(rb"</body\s*>", re.IGNORECASE)
 NON_IDEMPOTENT_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 
@@ -180,11 +195,17 @@ def _resolve_float(cfg: Dict[str, Any], key: str, default: float, lo: float, hi:
 
 
 def _parse_allowed_origin_ports(raw: Any) -> Tuple[int, ...]:
-    """Parse an explicit optional list of loopback origin ports (default empty -> same-origin only)."""
-    if not raw or not isinstance(raw, (list, tuple, set)):
+    """Parse an explicit optional list or comma-separated string of loopback origin ports (default empty -> same-origin only)."""
+    if not raw:
+        return ()
+    if isinstance(raw, str):
+        items: Iterable[Any] = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = raw
+    else:
         return ()
     ports: Set[int] = set()
-    for item in raw:
+    for item in items:
         try:
             p = int(item)
             if 1 <= p <= 65535:
@@ -567,7 +588,7 @@ def discover_collie_ui_proxy(
         if not manifest:
             continue
         plugin_id = str(manifest.get("id") or pdir.name).strip()
-        if not plugin_id or plugin_id == PLUGIN_ID or plugin_id in disabled_ids:
+        if not plugin_id or plugin_id == PLUGIN_ID or plugin_id in MERGED_PEER_PLUGIN_IDS or plugin_id in disabled_ids:
             continue
         if str(manifest.get("kind") or "").strip().lower() != "service":
             continue
@@ -702,9 +723,10 @@ def _validate_request_security(
     *,
     is_websocket: bool = False,
     allowed_origin_ports: Optional[Iterable[int]] = None,
+    listen_port: Optional[int] = None,
 ) -> Tuple[bool, str]:
-    """Enforce loopback Host on ALL requests, and loopback plain-HTTP Origin +
-    non-cross-site Sec-Fetch-Site on unsafe HTTP methods and WebSocket upgrades."""
+    """Enforce loopback Host (pinned to `listen_port` or `allowed_origin_ports`) on ALL requests,
+    and loopback plain-HTTP Origin + non-cross-site Sec-Fetch-Site on unsafe HTTP methods and WebSocket upgrades."""
     get_all = getattr(headers, "get_all", None)
     if callable(get_all):
         host_values = list(get_all("Host") or [])
@@ -718,6 +740,17 @@ def _validate_request_security(
     parsed_host = _parse_loopback_host_header(host_hdr)
     if parsed_host is None:
         return False, "forbidden_host"
+
+    allowed_host_ports: Set[int] = set()
+    if listen_port is not None:
+        allowed_host_ports.add(int(listen_port))
+    if allowed_origin_ports is not None:
+        allowed_host_ports.update(int(p) for p in allowed_origin_ports)
+    if allowed_host_ports:
+        _, host_port = parsed_host
+        eff_host_port = host_port if host_port is not None else 80
+        if eff_host_port not in allowed_host_ports:
+            return False, "forbidden_host"
 
     if is_websocket or method.upper() not in SAFE_HTTP_METHODS:
         if callable(get_all):
@@ -898,28 +931,103 @@ def _stamp_sidebar_asset_versions(html_bytes: bytes, version: str = PLUGIN_VERSI
     return _SIDEBAR_ASSET_VERSION_RE.sub(lambda m: m.group(1) + ver_bytes, html_bytes)
 
 
-def inject_task_radar_script(html_bytes: bytes, proxy_prefix: str = "") -> bytes:
-    """Insert single `<script src="/_task_radar/static/inject.js?v=..." defer></script>` before `</body>`.
+def resolve_topic_lanes_ui_cfg(cfg: Dict[str, Any], proxy_prefix: str = "") -> Dict[str, Any]:
+    """Normalize merged Topic Lanes UI settings from task-radar config.json."""
+    tint = str(cfg.get("tint_strength") or "balanced").strip().lower()
+    if tint not in VALID_TINT_STRENGTHS:
+        tint = "balanced"
+    focus_mode = str(cfg.get("focus_mode") or "filter").strip().lower()
+    if focus_mode not in VALID_FOCUS_MODES:
+        focus_mode = "filter"
+    lanes_enabled = cfg.get("topic_lanes_enabled", True)
+    return {
+        "version": PLUGIN_VERSION,
+        "pluginId": PLUGIN_ID,
+        "defaultEnabled": bool(lanes_enabled),
+        "tintStrength": tint,
+        "showLaneBadge": bool(cfg.get("show_lane_badge", True)),
+        "showQuickBar": bool(cfg.get("show_quick_bar", True)),
+        "focusMode": focus_mode,
+        "proxyPrefix": proxy_prefix,
+        "apiBase": f"{proxy_prefix}{INTERNAL_PREFIX}",
+    }
 
-    When served via Collie Hub's `/plugins/task-radar/` proxy (`X-Forwarded-Prefix`), places
-    `window.__colliePluginProxyPrefix` immediately BEFORE `<head>` so it executes ahead of
-    Collie Hub's post-`<head>` fetch-rewriting shim (`if(window.__colliePluginProxyPrefix===P)return;`).
-    Otherwise Collie Hub rewrites `/api/*` into `/plugins/task-radar/api/*` (where session
-    credentials are stripped -> HTTP 401 -> login prompt).
+
+def inject_task_radar_script(
+    html_bytes: bytes,
+    proxy_prefix: str = "",
+    topic_lanes_cfg: Optional[Dict[str, Any]] = None,
+) -> bytes:
+    """Inject task-radar left sidebar injector + merged Topic Lanes CSS/JS into root HTML.
+
+    - Strictly skipped on `?native=1` (caller checks `is_native_bypass_query`).
+    - Zero inline `<script>` injection: Topic Lanes config is serialized via HTML-escaped
+      `data-tl-cfg` on the deferred `<script>` tag. When `X-Forwarded-Prefix` is set, a tiny
+      synchronous external `proxy_prefix.js` `<script src="...">` is placed immediately BEFORE
+      `<head>` so `window.__colliePluginProxyPrefix` is populated before Collie Hub's `<head>`
+      proxy shim runs (preventing Hub from rewriting `/api/*` through `/plugins/task-radar/`
+      into 401), alongside `<meta name="collie-plugin-proxy-prefix" content="...">` inside `<head>`.
     """
     out = html_bytes
-    if proxy_prefix and b"__colliePluginProxyPrefix" not in out:
-        prefix_json = json.dumps(proxy_prefix).replace("</", "<\\/")
-        pre_head = f"<script>window.__colliePluginProxyPrefix={prefix_json};</script>".encode("utf-8")
-        if HEAD_OPEN_RE.search(out):
-            out = HEAD_OPEN_RE.sub(lambda m: pre_head + m.group(0), out, count=1)
+    asset_prefix = proxy_prefix.rstrip("/") if proxy_prefix else ""
+    if asset_prefix:
+        prefix_attr = _html.escape(asset_prefix, quote=True)
+        if PROXY_PREFIX_JS_BASE.encode("utf-8") not in out:
+            proxy_script_src = _html.escape(f"{asset_prefix}{PROXY_PREFIX_JS_SRC}", quote=True)
+            proxy_script_tag = (
+                f'<script src="{proxy_script_src}" data-proxy-prefix="{prefix_attr}"></script>\n'
+            ).encode("utf-8")
+            if HEAD_OPEN_RE.search(out):
+                out = HEAD_OPEN_RE.sub(lambda m: proxy_script_tag + m.group(0), out, count=1)
+            else:
+                out = proxy_script_tag + out
+
+        if b'name="collie-plugin-proxy-prefix"' not in out:
+            meta_tag = f'\n<meta name="collie-plugin-proxy-prefix" content="{prefix_attr}">'.encode("utf-8")
+            if HEAD_OPEN_RE.search(out):
+                out = HEAD_OPEN_RE.sub(lambda m: m.group(0) + meta_tag, out, count=1)
+            elif HEAD_CLOSE_RE.search(out):
+                out = HEAD_CLOSE_RE.sub(lambda m: meta_tag + b"\n" + m.group(0), out, count=1)
+            else:
+                out = meta_tag + b"\n" + out
+
+    tl_cfg = (
+        dict(topic_lanes_cfg)
+        if isinstance(topic_lanes_cfg, dict)
+        else resolve_topic_lanes_ui_cfg({}, proxy_prefix=asset_prefix)
+    )
+    tl_enabled = bool(tl_cfg.get("defaultEnabled", True))
+
+    if tl_enabled and TOPIC_LANES_CSS_BASE.encode("utf-8") not in out:
+        css_href = _html.escape(f"{asset_prefix}{TOPIC_LANES_CSS_HREF}", quote=True)
+        css_tag = f'\n<link rel="stylesheet" href="{css_href}">\n'.encode("utf-8")
+        if HEAD_CLOSE_RE.search(out):
+            out = HEAD_CLOSE_RE.sub(lambda m: css_tag + m.group(0), out, count=1)
         else:
-            out = pre_head + out
+            out = css_tag + out
+
+    body_tags: List[bytes] = []
     if INJECT_SCRIPT_BASE.encode("utf-8") not in out:
-        if BODY_CLOSE_RE.search(out):
-            out = BODY_CLOSE_RE.sub(lambda m: INJECT_TAG_BYTES + m.group(0), out, count=1)
+        if asset_prefix:
+            inject_src = _html.escape(f"{asset_prefix}{INJECT_SCRIPT_SRC}", quote=True)
+            body_tags.append(f'\n<script src="{inject_src}" defer></script>\n'.encode("utf-8"))
         else:
-            out = out + INJECT_TAG_BYTES
+            body_tags.append(INJECT_TAG_BYTES)
+    if tl_enabled and TOPIC_LANES_JS_BASE.encode("utf-8") not in out:
+        cfg_json = json.dumps(tl_cfg, ensure_ascii=False, separators=(",", ":"))
+        cfg_attr = _html.escape(cfg_json, quote=True)
+        tl_src = _html.escape(f"{asset_prefix}{TOPIC_LANES_JS_SRC}", quote=True)
+        tl_script_tag = (
+            f'<script src="{tl_src}" data-tl-cfg="{cfg_attr}" defer></script>\n'
+        ).encode("utf-8")
+        body_tags.append(tl_script_tag)
+
+    if body_tags:
+        joined = b"".join(body_tags)
+        if BODY_CLOSE_RE.search(out):
+            out = BODY_CLOSE_RE.sub(lambda m: joined + m.group(0), out, count=1)
+        else:
+            out = out + joined
     return out
 
 
@@ -991,37 +1099,290 @@ def _empty_degraded_snapshot() -> Dict[str, Any]:
     }
 
 
-class SnapshotCache:
-    """Thread-safe short-TTL cache to avoid redundant SQLite reads under concurrent polls."""
+class TopicColorRegistry:
+    """Persisted, append-only immutable topic -> color_index (0..15) registry (v2).
 
-    def __init__(self, collie_dir: Path, lookback_days: int = DEFAULT_LOOKBACK_DAYS, ttl_sec: float = 0.5) -> None:
+    Stored exclusively inside task-radar's own `${data_dir}/topic_colors.json` (0600).
+    Existing topic mappings are NEVER overwritten in normal operation, guaranteeing zero
+    color jumps across status transitions (`pending` <-> `running` <-> `done` <-> `archived`),
+    reloads, or restarts. On one-time migration from v1 (`lane_count: 10`) to v2
+    (`lane_count: 16`), only colliding duplicates among currently active topics may be
+    reassigned while non-colliding active topics stay stable.
+    """
+
+    REGISTRY_VERSION = collector.TOPIC_COLOR_REGISTRY_VERSION
+
+    def __init__(self, data_dir: Optional[Path] = None, lane_count: int = collector.TOPIC_LANE_COUNT) -> None:
+        self.lane_count = max(1, int(lane_count))
+        self.path: Optional[Path] = (data_dir / "topic_colors.json") if data_dir is not None else None
+        self._lock = threading.Lock()
+        self._colors: Dict[str, int] = {}
+        self._file_version: int = self.REGISTRY_VERSION
+        self._file_lane_count: int = self.lane_count
+        self._needs_migration: bool = False
+        self._load()
+
+    def _load(self) -> None:
+        if self.path is None or not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        try:
+            fver = int(raw.get("version") or 1)
+        except (ValueError, TypeError):
+            fver = 1
+        try:
+            flanes = int(raw.get("lane_count") or 10)
+        except (ValueError, TypeError):
+            flanes = 10
+        self._file_version = fver
+        self._file_lane_count = flanes
+        self._needs_migration = fver < self.REGISTRY_VERSION or flanes != self.lane_count
+
+        src = raw.get("colors") if isinstance(raw.get("colors"), dict) else raw
+        if not isinstance(src, dict):
+            return
+        loaded: Dict[str, int] = {}
+        for k, v in src.items():
+            if not isinstance(k, str) or not k or isinstance(v, bool):
+                continue
+            try:
+                iv = int(v)
+            except (ValueError, TypeError):
+                continue
+            if 0 <= iv < self.lane_count:
+                loaded[k] = iv
+        self._colors = loaded
+
+    def needs_migration(self) -> bool:
+        with self._lock:
+            return self._needs_migration
+
+    def snapshot_copy(self) -> Dict[str, int]:
+        with self._lock:
+            return dict(self._colors)
+
+    def commit_new(
+        self,
+        resolved: Dict[str, int],
+        *,
+        migrated_keys: Optional[Set[str]] = None,
+        force_upgrade: bool = False,
+    ) -> Dict[str, int]:
+        """Persist newly assigned topic colors atomically (and one-time v1->v2 active collision migration)."""
+        changed = False
+        should_write = False
+        with self._lock:
+            allow_migrate = bool((self._needs_migration or force_upgrade) and migrated_keys)
+            for k, v in resolved.items():
+                if not isinstance(k, str) or not k or isinstance(v, bool):
+                    continue
+                try:
+                    iv = int(v)
+                except (ValueError, TypeError):
+                    continue
+                if not (0 <= iv < self.lane_count):
+                    continue
+                if k not in self._colors:
+                    self._colors[k] = iv
+                    changed = True
+                elif allow_migrate and migrated_keys is not None and k in migrated_keys and self._colors[k] != iv:
+                    self._colors[k] = iv
+                    changed = True
+            if changed or force_upgrade or self._needs_migration:
+                should_write = True
+                self._needs_migration = False
+                self._file_version = self.REGISTRY_VERSION
+                self._file_lane_count = self.lane_count
+            out = dict(self._colors)
+            if should_write and self.path is not None:
+                try:
+                    payload = json.dumps(
+                        {
+                            "version": self.REGISTRY_VERSION,
+                            "lane_count": self.lane_count,
+                            "colors": out,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        indent=2,
+                    ) + "\n"
+                    _write_private_file(self.path, payload)
+                except OSError:
+                    pass
+        return out
+
+
+class SnapshotCache:
+    """Thread-safe snapshot cache with source-signature change detection and pre-serialized JSON.
+
+    Avoids redundant SQLite scans and JSON re-serialization across SSE ticks and concurrent polls:
+    - Serves cached snapshot immediately within `ttl_sec` (or caller `max_age_sec`).
+    - When `(herd.db, herd.db-wal, tasks/, tasks/done/, topic_colors.json, active worker heartbeat
+      files)` are unchanged and within `unchanged_ttl_sec` (default 5.0s), serves cached snapshot
+      and pre-serialized JSON bytes with ZERO SQLite queries and ZERO JSON serialization.
+    - Single-flight `_refresh_lock` prevents concurrent SSE clients from triggering duplicate
+      collections in parallel.
+    """
+
+    def __init__(
+        self,
+        collie_dir: Path,
+        lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+        ttl_sec: float = DEFAULT_CACHE_TTL_SEC,
+        unchanged_ttl_sec: float = DEFAULT_CACHE_UNCHANGED_TTL_SEC,
+        color_registry: Optional[TopicColorRegistry] = None,
+    ) -> None:
         self.collie_dir = collie_dir
         self.lookback_days = lookback_days
-        self.ttl_sec = ttl_sec
+        self.ttl_sec = max(0.0, float(ttl_sec))
+        self.unchanged_ttl_sec = max(self.ttl_sec, float(unchanged_ttl_sec))
+        self.color_registry = color_registry
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._cached_at = 0.0
         self._cached_snap: Optional[Dict[str, Any]] = None
         self._cached_fp: str = ""
+        self._cached_json: str = ""
+        self._cached_json_bytes: bytes = b""
+        self._cached_sig: Optional[Tuple[Any, ...]] = None
+        self._cached_probe_paths: Tuple[str, ...] = ()
+        self.refresh_count: int = 0
+        self.cache_hit_count: int = 0
 
-    def get(self, force: bool = False) -> Tuple[Dict[str, Any], str]:
-        now_m = time.monotonic()
+    def _source_signature(self, probe_paths: Iterable[str]) -> Tuple[Any, ...]:
+        color_path = self.color_registry.path if self.color_registry is not None else None
+        return collector.compute_source_signature(
+            self.collie_dir,
+            color_registry_path=color_path,
+            worker_probe_paths=probe_paths,
+        )
+
+    def _try_cache_hit(
+        self,
+        now_m: float,
+        max_age: float,
+    ) -> Optional[Tuple[Dict[str, Any], str, str, bytes]]:
         with self._lock:
-            if not force and self._cached_snap is not None and (now_m - self._cached_at) < self.ttl_sec:
-                return self._cached_snap, self._cached_fp
-            fallback_snap = self._cached_snap
-            fallback_fp = self._cached_fp
-        try:
-            snap = collector.collect_snapshot(self.collie_dir, lookback_days=self.lookback_days)
-            fp = collector.snapshot_fingerprint(snap)
-        except (sqlite3.Error, OSError):
-            if fallback_snap is not None:
-                return fallback_snap, fallback_fp
-            degraded = _empty_degraded_snapshot()
-            return degraded, collector.snapshot_fingerprint(degraded)
-        with self._lock:
-            self._cached_at = time.monotonic()
-            self._cached_snap = snap
-            self._cached_fp = fp
+            snap = self._cached_snap
+            if snap is None:
+                return None
+            age = now_m - self._cached_at
+            if age < self.ttl_sec:
+                self.cache_hit_count += 1
+                return snap, self._cached_fp, self._cached_json, self._cached_json_bytes
+            effective_unchanged_ttl = max(self.unchanged_ttl_sec, max_age)
+            if age >= effective_unchanged_ttl:
+                return None
+            cached_sig = self._cached_sig
+            probe_paths = self._cached_probe_paths
+            cached_fp = self._cached_fp
+            cached_json = self._cached_json
+            cached_json_bytes = self._cached_json_bytes
+        if cached_sig is not None:
+            cur_sig = self._source_signature(probe_paths)
+            if cur_sig == cached_sig:
+                with self._lock:
+                    self.cache_hit_count += 1
+                return snap, cached_fp, cached_json, cached_json_bytes
+        return None
+
+    def get_serialized(
+        self,
+        force: bool = False,
+        *,
+        max_age_sec: Optional[float] = None,
+    ) -> Tuple[Dict[str, Any], str, str, bytes]:
+        max_age = float(max_age_sec) if (max_age_sec is not None and max_age_sec > 0) else 0.0
+        if not force:
+            hit = self._try_cache_hit(time.monotonic(), max_age)
+            if hit is not None:
+                return hit
+
+        with self._refresh_lock:
+            if not force:
+                hit = self._try_cache_hit(time.monotonic(), max_age)
+                if hit is not None:
+                    return hit
+
+            with self._lock:
+                fallback_snap = self._cached_snap
+                fallback_fp = self._cached_fp
+                fallback_json = self._cached_json
+                fallback_bytes = self._cached_json_bytes
+
+            try:
+                reg_copy = self.color_registry.snapshot_copy() if self.color_registry is not None else None
+                needs_migration = self.color_registry.needs_migration() if self.color_registry is not None else False
+                reassigned_keys: Set[str] = set()
+                probe_paths_list: List[str] = []
+                snap = collector.collect_snapshot(
+                    self.collie_dir,
+                    lookback_days=self.lookback_days,
+                    color_registry=reg_copy,
+                    dedupe_active_collisions=needs_migration,
+                    reassigned_keys_out=reassigned_keys,
+                    worker_probe_paths_out=probe_paths_list,
+                )
+                if self.color_registry is not None and isinstance(snap.get("topic_colors"), dict):
+                    locked = self.color_registry.commit_new(
+                        snap["topic_colors"],
+                        migrated_keys=reassigned_keys if needs_migration else None,
+                        force_upgrade=needs_migration,
+                    )
+                else:
+                    locked = snap.get("topic_colors") if isinstance(snap.get("topic_colors"), dict) else {}
+
+                # Guarantee every topic's color_index matches the locked registry, and emit ONLY
+                # currently active (non-archived) topics in snapshot/SSE `topic_colors` to prevent
+                # unbounded payload growth over time.
+                active_topic_colors: Dict[str, int] = {}
+                for item in snap.get("topics") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    key = collector.canonical_topic_color_key(
+                        str(item.get("topic") or item.get("title") or item.get("id") or "")
+                    )
+                    if key in locked:
+                        item["color_index"] = locked[key]
+                        if item.get("bucket") != "archived":
+                            active_topic_colors[key] = locked[key]
+                snap["topic_colors"] = active_topic_colors
+                fp = collector.snapshot_fingerprint(snap)
+                snap_json = json.dumps(snap, ensure_ascii=False, separators=(",", ":"))
+                snap_json_bytes = snap_json.encode("utf-8")
+                probe_paths_tup = tuple(sorted(set(probe_paths_list)))
+                sig = self._source_signature(probe_paths_tup)
+            except (sqlite3.Error, OSError):
+                if fallback_snap is not None:
+                    return fallback_snap, fallback_fp, fallback_json, fallback_bytes
+                degraded = _empty_degraded_snapshot()
+                deg_fp = collector.snapshot_fingerprint(degraded)
+                deg_json = json.dumps(degraded, ensure_ascii=False, separators=(",", ":"))
+                return degraded, deg_fp, deg_json, deg_json.encode("utf-8")
+
+            with self._lock:
+                self._cached_at = time.monotonic()
+                self._cached_snap = snap
+                self._cached_fp = fp
+                self._cached_json = snap_json
+                self._cached_json_bytes = snap_json_bytes
+                self._cached_sig = sig
+                self._cached_probe_paths = probe_paths_tup
+                self.refresh_count += 1
+            return snap, fp, snap_json, snap_json_bytes
+
+    def get(
+        self,
+        force: bool = False,
+        *,
+        max_age_sec: Optional[float] = None,
+    ) -> Tuple[Dict[str, Any], str]:
+        snap, fp, _, _ = self.get_serialized(force=force, max_age_sec=max_age_sec)
         return snap, fp
 
 
@@ -1060,7 +1421,12 @@ class TaskRadarServer(ThreadingHTTPServer):
         self.idle_after_polls = idle_after_polls
         self.heartbeat_sec = heartbeat_sec
         self.stop_event = threading.Event()
-        self.cache = SnapshotCache(collie_dir, lookback_days=lookback_days)
+        self.color_registry = TopicColorRegistry(data_dir=data_dir)
+        self.cache = SnapshotCache(
+            collie_dir,
+            lookback_days=lookback_days,
+            color_registry=self.color_registry,
+        )
         self.max_request_body_bytes = max_request_body_bytes
         self.request_header_timeout = request_header_timeout
         self.request_body_timeout = request_body_timeout
@@ -1139,6 +1505,10 @@ class TaskRadarServer(ThreadingHTTPServer):
     def sse_client_count(self) -> int:
         with self._sse_lock:
             return self._sse_clients
+
+    def current_topic_lanes_cfg(self, proxy_prefix: str = "") -> Dict[str, Any]:
+        cfg = _load_config(self.data_dir) if self.data_dir is not None else {}
+        return resolve_topic_lanes_ui_cfg(cfg, proxy_prefix=proxy_prefix)
 
     def next_event_id(self) -> int:
         with self._sse_lock:
@@ -1316,13 +1686,13 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
 
         srv.inc_sse()
         try:
-            snap, last_fp = srv.cache.get(force=False)
+            snap, last_fp, snap_json, _ = srv.cache.get_serialized(force=False)
             ev_id = srv.next_event_id()
             init_frame = (
                 f"retry: 3000\n"
                 f"id: {ev_id}\n"
                 f"event: snapshot\n"
-                f"data: {json.dumps(snap, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                f"data: {snap_json}\n\n"
             ).encode("utf-8")
             self.wfile.write(init_frame)
             self.wfile.flush()
@@ -1339,7 +1709,12 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
                 if srv.stop_event.wait(timeout=interval):
                     break
 
-                snap, fp = srv.cache.get(force=False)
+                # Coalesce staggered SSE clients onto a single shared refresh cadence.
+                sse_max_age = max(0.0, min(interval * 0.85, srv.idle_interval))
+                snap, fp, snap_json, _ = srv.cache.get_serialized(
+                    force=False,
+                    max_age_sec=sse_max_age,
+                )
                 now_m = time.monotonic()
                 if fp != last_fp:
                     last_fp = fp
@@ -1349,7 +1724,7 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
                     frame = (
                         f"id: {ev_id}\n"
                         f"event: snapshot\n"
-                        f"data: {json.dumps(snap, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                        f"data: {snap_json}\n\n"
                     ).encode("utf-8")
                     self.wfile.write(frame)
                     self.wfile.flush()
@@ -1362,7 +1737,7 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
                             frame = (
                                 f"id: {ev_id}\n"
                                 f"event: snapshot\n"
-                                f"data: {json.dumps(snap, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                                f"data: {snap_json}\n\n"
                             ).encode("utf-8")
                             self.wfile.write(frame)
                         else:
@@ -1405,8 +1780,35 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
             return True
 
         if sub == "/api/snapshot":
+            _, _, _, snap_bytes = self.server.cache.get_serialized(force=False)
+            self._send_bytes(
+                200,
+                snap_bytes,
+                "application/json; charset=utf-8",
+                cache_control="no-store",
+            )
+            return True
+
+        if sub == "/api/colors":
             snap, _ = self.server.cache.get(force=False)
-            self._send_json(200, snap)
+            colors_map = (
+                snap["topic_colors"]
+                if isinstance(snap.get("topic_colors"), dict)
+                else self.server.color_registry.snapshot_copy()
+            )
+            self._send_json(
+                200,
+                {
+                    "version": __version__,
+                    "lane_count": collector.TOPIC_LANE_COUNT,
+                    "colors": colors_map,
+                },
+            )
+            return True
+
+        if sub == "/api/ui-config":
+            proxy_prefix = _safe_forwarded_prefix(self.headers.get("X-Forwarded-Prefix", ""))
+            self._send_json(200, self.server.current_topic_lanes_cfg(proxy_prefix=proxy_prefix))
             return True
 
         if sub == "/api/stream":
@@ -1450,8 +1852,13 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/snapshot":
-            snap, _ = self.server.cache.get(force=False)
-            self._send_json(200, snap)
+            _, _, _, snap_bytes = self.server.cache.get_serialized(force=False)
+            self._send_bytes(
+                200,
+                snap_bytes,
+                "application/json; charset=utf-8",
+                cache_control="no-store",
+            )
             return
 
         if path == "/api/stream":
@@ -1820,6 +2227,7 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
             method,
             is_websocket=is_ws,
             allowed_origin_ports=self.server.allowed_origin_ports,
+            listen_port=self.server.bound_port,
         )
         if not ok:
             self.close_connection = True
@@ -1943,7 +2351,11 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
                         raw_body = gzip.decompress(raw_body)
                     except OSError:
                         pass
-                injected = inject_task_radar_script(raw_body, proxy_prefix=proxy_prefix)
+                injected = inject_task_radar_script(
+                    raw_body,
+                    proxy_prefix=proxy_prefix,
+                    topic_lanes_cfg=self.server.current_topic_lanes_cfg(proxy_prefix=proxy_prefix),
+                )
                 self.send_response(resp.status, resp.reason)
                 for k, v in resp.getheaders():
                     kl = k.lower()
@@ -2167,13 +2579,45 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
 
 def _write_private_file(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    tmp.write_text(content, encoding="utf-8")
+    data = content.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    tmp_path: Optional[Path] = None
+    fd = -1
+    for _ in range(16):
+        cand = path.with_name(
+            f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+        )
+        try:
+            fd = os.open(str(cand), flags, 0o600)
+            tmp_path = cand
+            break
+        except FileExistsError:
+            continue
+    if fd < 0 or tmp_path is None:
+        raise OSError(f"failed to allocate unique temp file for {path}")
     try:
-        tmp.chmod(0o600)
-    except OSError:
-        pass
-    tmp.replace(path)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+            fh.flush()
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(str(tmp_path), str(path))
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _cleanup_runtime_files(data_dir: Path, expected_pid: Optional[int] = None) -> None:

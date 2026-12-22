@@ -1828,8 +1828,8 @@ class TestCollectorSecurityAndSqlite(unittest.TestCase):
                         self.assertIn("idx_entries_topic_at", joined, f"entries query missed idx_entries_topic_at: {norm} -> {joined}")
 
                 self.assertGreaterEqual(checked_triggers_status, 1, "expected to verify triggers(status) polling query")
-                # Recent topics 6a + recent_main 6a + pinned 6a + DISTINCT 6e + window IN 6e + fallback = 6e
-                self.assertGreaterEqual(checked_entries_topic, 6, f"expected >=6 entries(topic) queries, got {checked_entries_topic}")
+                # Recent topics 6a + recent_main 6a + pinned 6a + DISTINCT 6e + per-topic indexed lookup 6e
+                self.assertGreaterEqual(checked_entries_topic, 5, f"expected >=5 entries(topic) queries, got {checked_entries_topic}")
             finally:
                 check_conn.close()
 
@@ -1974,23 +1974,60 @@ class TestServerSecurityAndProxy(unittest.TestCase):
                         self.assertIn(directive, csp)
                     self.assertNotIn("127.0.0.1:*", csp)
                     self.assertNotIn("localhost:*", csp)
-                    self.assertIn(b"?v=0.9.6", body)
+                    self.assertIn(b"?v=0.10.0", body)
+                    # Verify synchronous external proxy_prefix.js is served under both direct & /plugins/task-radar/ paths
+                    for asset_path in (
+                        "/_task_radar/static/proxy_prefix.js?v=0.10.0",
+                        "/plugins/task-radar/_task_radar/static/proxy_prefix.js?v=0.10.0",
+                    ):
+                        conn.request("GET", asset_path)
+                        r_pp = conn.getresponse()
+                        b_pp = r_pp.read()
+                        self.assertEqual(r_pp.status, 200)
+                        self.assertIn("javascript", (r_pp.getheader("Content-Type") or "").lower())
+                        self.assertIn(b"__colliePluginProxyPrefix", b_pp)
                 finally:
                     conn.close()
             finally:
                 self._stop_server(srv, t)
 
-    def test_head_injection_precedes_collie_hub_post_head_shim(self) -> None:
+    def test_head_injection_places_non_inline_meta_inside_head(self) -> None:
         html = b"<!DOCTYPE html><html><head lang='en'><title>Collie</title></head><body><div>hi</div></body></html>"
         injected = server.inject_task_radar_script(html, proxy_prefix="/plugins/task-radar")
-        head_open = injected.index(b"<head lang='en'>")
-        prefix_idx = injected.index(b"window.__colliePluginProxyPrefix")
-        # Must execute before Collie Hub's post-<head> fetch-rewriting shim so Hub's
-        # `if(window.__colliePluginProxyPrefix===P)return;` guard short-circuits and
-        # native `/api/*` requests keep Collie session auth instead of hitting 401.
-        self.assertLess(prefix_idx, head_open)
-        self.assertIn(b'/_task_radar/static/inject.js?v=0.9.6', injected)
+        head_open_start = injected.index(b"<head lang='en'>")
+        head_open_end = head_open_start + len(b"<head lang='en'>")
+        head_close = injected.index(b"</head>")
+        proxy_tag = (
+            b'<script src="/plugins/task-radar/_task_radar/static/proxy_prefix.js?v=0.10.0"'
+            b' data-proxy-prefix="/plugins/task-radar"></script>'
+        )
+        meta_tag = b'<meta name="collie-plugin-proxy-prefix" content="/plugins/task-radar">'
+        self.assertIn(proxy_tag, injected)
+        self.assertIn(meta_tag, injected)
+        proxy_idx = injected.index(proxy_tag)
+        meta_idx = injected.index(meta_tag)
+        # External sync proxy_prefix.js sits BEFORE <head> (short-circuiting Hub's <head> shim),
+        # <meta> sits strictly inside <head>...</head>, and ZERO inline <script> exists anywhere.
+        self.assertLess(proxy_idx, head_open_start)
+        self.assertGreaterEqual(meta_idx, head_open_end)
+        self.assertLess(meta_idx, head_close)
+        self.assertNotIn(b"<script>window.__colliePluginProxyPrefix", injected)
+        self.assertNotIn(b"<script>", injected)
+        self.assertIn(b'/plugins/task-radar/_task_radar/static/topic-lanes.css?v=0.10.0', injected)
+        self.assertLess(injected.index(b"topic-lanes.css"), head_close)
+        self.assertIn(b'/plugins/task-radar/_task_radar/static/inject.js?v=0.10.0', injected)
+        self.assertIn(b'/plugins/task-radar/_task_radar/static/topic-lanes.js?v=0.10.0', injected)
+        self.assertIn(b'data-tl-cfg="', injected)
         self.assertLess(injected.index(b"inject.js"), injected.index(b"</body>"))
+        self.assertLess(injected.index(b"topic-lanes.js"), injected.index(b"</body>"))
+
+        # Direct root access (proxy_prefix="") omits proxy_prefix.js & meta and uses root /_task_radar/ paths
+        direct = server.inject_task_radar_script(html, proxy_prefix="")
+        self.assertNotIn(b"proxy_prefix.js", direct)
+        self.assertNotIn(b'name="collie-plugin-proxy-prefix"', direct)
+        self.assertIn(b'href="/_task_radar/static/topic-lanes.css?v=0.10.0"', direct)
+        self.assertIn(b'src="/_task_radar/static/inject.js?v=0.10.0"', direct)
+        self.assertIn(b'src="/_task_radar/static/topic-lanes.js?v=0.10.0"', direct)
 
     def test_no_post_replay_after_connect_and_failover_only_on_connect_error(self) -> None:
         fallback_hits: List[Tuple[str, bytes]] = []
@@ -2150,12 +2187,18 @@ class TestServerSecurityAndProxy(unittest.TestCase):
             srv, t = self._start_server(cdir, active_interval=0.05)
             force_flags: List[bool] = []
             orig_get = srv.cache.get
+            orig_get_ser = srv.cache.get_serialized
 
-            def _spy_get(force: bool = False) -> Tuple[Dict[str, Any], str]:
+            def _spy_get(force: bool = False, **kwargs: Any) -> Tuple[Dict[str, Any], str]:
                 force_flags.append(bool(force))
-                return orig_get(force=force)
+                return orig_get(force=force, **kwargs)
+
+            def _spy_get_ser(force: bool = False, **kwargs: Any) -> Tuple[Dict[str, Any], str, str, bytes]:
+                force_flags.append(bool(force))
+                return orig_get_ser(force=force, **kwargs)
 
             srv.cache.get = _spy_get  # type: ignore[method-assign]
+            srv.cache.get_serialized = _spy_get_ser  # type: ignore[method-assign]
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", srv.bound_port, timeout=3.0)
                 try:
@@ -2217,7 +2260,9 @@ class TestServerSecurityAndProxy(unittest.TestCase):
                         r_norm = conn.getresponse()
                         b_norm = r_norm.read()
                         self.assertEqual(r_norm.status, 200)
-                        self.assertIn(b"/_task_radar/static/inject.js?v=0.9.6", b_norm)
+                        self.assertIn(b"/_task_radar/static/inject.js?v=0.10.0", b_norm)
+                        self.assertIn(b"/_task_radar/static/topic-lanes.js?v=0.10.0", b_norm)
+                        self.assertNotIn(b"/_task_radar/static/topic-lanes.js", b_native)
                     finally:
                         conn.close()
                 finally:
@@ -2385,7 +2430,7 @@ class TestServerSecurityAndProxy(unittest.TestCase):
                             self.assertEqual(r_root.status, 200)
                             self.assertEqual(r_root.getheader("X-Task-Radar-Self"), srv.instance_id)
                             self.assertIn(b'data-peer="beta-proxy"', b_root)
-                            self.assertIn(b"/_task_radar/static/inject.js?v=0.9.6", b_root)
+                            self.assertIn(b"/_task_radar/static/inject.js?v=0.10.0", b_root)
                         finally:
                             conn.close()
                     finally:
@@ -2864,7 +2909,7 @@ class TestRuntimeProbeAndStatus(unittest.TestCase):
             data = json.loads(res.stdout.strip())
             self.assertEqual(data["state"], "stopped")
             self.assertNotIn("web_url", data)
-            self.assertEqual(data["version"], "0.9.6")
+            self.assertEqual(data["version"], "0.10.0")
 
     def test_status_py_exposes_upstream_mode_and_resolved_upstream(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2936,28 +2981,44 @@ class TestFrontendAndManifestHygiene(unittest.TestCase):
     def test_manifest_config_and_layout_conventions(self) -> None:
         manifest = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema_version"], 2)
-        self.assertEqual(manifest["version"], "0.9.6")
-        self.assertEqual(manifest["name"], "牧群总览")
+        self.assertEqual(manifest["version"], "0.10.0")
+        self.assertEqual(manifest["name"], "Flock Overview")
         self.assertNotIn("web_url", manifest)
         self.assertEqual(manifest["permissions"]["access"], "read_write")
         self.assertEqual(manifest["permissions"]["write_confirmation"], "none")
         schema_keys = [item["key"] for item in manifest["config_schema"]]
         self.assertNotIn("theme", schema_keys)
+        self.assertNotIn("default_enabled", schema_keys)
         schema_by_key = {item["key"]: item for item in manifest["config_schema"]}
         self.assertEqual(schema_by_key["upstream_url"]["default"], "auto")
+        self.assertEqual(schema_by_key["sse_active_interval_sec"]["default"], 2.5)
+        for req_key in (
+            "topic_lanes_enabled",
+            "tint_strength",
+            "show_lane_badge",
+            "show_quick_bar",
+            "focus_mode",
+            "allowed_origin_ports",
+        ):
+            self.assertIn(req_key, schema_by_key)
 
         cfg_example = json.loads((PLUGIN_DIR / "config.example.json").read_text(encoding="utf-8"))
         self.assertNotIn("theme", cfg_example)
-        self.assertEqual(cfg_example["upstream_url"], "auto")
+        self.assertEqual(set(cfg_example.keys()), set(schema_keys))
+        for key, item in schema_by_key.items():
+            self.assertEqual(cfg_example[key], item["default"], f"config.example.json mismatch for {key}")
 
         # Shared repo root LICENSE only (no per-plugin LICENSE) and no binary GIFs inside plugin/
         self.assertFalse((PLUGIN_DIR / "LICENSE").exists())
         self.assertEqual(list(PLUGIN_DIR.rglob("*.gif")), [])
 
-        # All versioned modules aligned at 0.9.6
-        self.assertEqual(collector.__version__, "0.9.6")
-        self.assertEqual(server.__version__, "0.9.6")
-        self.assertEqual(status.DEFAULT_VERSION, "0.9.6")
+        # All versioned modules aligned at 0.10.0
+        self.assertEqual(collector.__version__, "0.10.0")
+        self.assertEqual(server.__version__, "0.10.0")
+        self.assertEqual(status.DEFAULT_VERSION, "0.10.0")
+        sidebar_html = (STATIC_DIR / "sidebar.html").read_text(encoding="utf-8")
+        self.assertIn("v0.10.0", sidebar_html)
+        self.assertNotIn("v0.9.6", sidebar_html)
 
     def test_js_syntax_and_security_hygiene(self) -> None:
         sidebar_js = (STATIC_DIR / "sidebar.js").read_text(encoding="utf-8")
@@ -3031,7 +3092,7 @@ class TestFrontendAndManifestHygiene(unittest.TestCase):
         # Node syntax check & behavioral smoke test when node is installed
         node_bin = shutil.which("node")
         if node_bin:
-            for js_file in ("physics_engine.js", "inject.js", "sidebar.js"):
+            for js_file in ("physics_engine.js", "inject.js", "sidebar.js", "topic-lanes.js"):
                 res = subprocess.run(
                     [node_bin, "--check", str(STATIC_DIR / js_file)],
                     capture_output=True,
@@ -3052,7 +3113,7 @@ class TestFrontendAndManifestHygiene(unittest.TestCase):
                 "const slots = P.computeMeadowSheepSlots('running', 12);"
                 "if (slots.rendered !== 10 || slots.overflow !== 2) process.exit(13);"
                 "if (!I.isNativeBypassUrl('?native=1')) process.exit(14);"
-                "if (I.PLUGIN_VERSION !== '0.9.6') process.exit(15);"
+                "if (I.PLUGIN_VERSION !== '0.10.0') process.exit(15);"
                 "if (typeof I.readCollieThreadsDom !== 'undefined') process.exit(16);"
                 "if (typeof I.readNativeThreadsDom !== 'undefined') process.exit(17);"
                 "if (I.LOCAL_ARCHIVE_STORAGE_KEY !== 'taskRadar.archivedTopics.v1') process.exit(18);"
@@ -3534,7 +3595,7 @@ vm.runInContext(sidebarSrc, sandbox);
 
 const S = sandbox.TaskRadarSidebar;
 const eqCounts = (expected) => assert.deepStrictEqual(JSON.parse(JSON.stringify(S.getLiveCounts())), expected);
-assert.strictEqual(S.PLUGIN_VERSION, "0.9.6");
+assert.strictEqual(S.PLUGIN_VERSION, "0.10.0");
 assert.strictEqual(S.LOCAL_ARCHIVE_STORAGE_KEY, "taskRadar.archivedTopics.v1");
 assert.strictEqual(S.LOCAL_ARCHIVE_TTL_MS, 30 * 86400 * 1000);
 assert.strictEqual(typeof S.applyDomSyncMessage, "undefined");
@@ -5882,6 +5943,517 @@ console.log("HAS_INJECT_PARENT_NO_80MS_RACE_OK");
         )
         self.assertEqual(res.returncode, 0, f"hasInjectParent locate race test failed: {res.stderr}\n{res.stdout}")
         self.assertIn("HAS_INJECT_PARENT_NO_80MS_RACE_OK", res.stdout)
+
+
+class TestV010SecurityAndMergedTopicLanes(unittest.TestCase):
+    """Comprehensive v0.10.0 tests covering Layers 1-3 security gates, runtime_probe,
+    16-hue TopicColorRegistry, CPU cache optimizations, and merged Topic Lanes frontend."""
+
+    def _start_srv(
+        self,
+        collie_dir: Path,
+        *,
+        upstream_url: Optional[str] = None,
+        fallback_upstream_url: Optional[str] = None,
+        allowed_origin_ports: Optional[List[int]] = None,
+    ) -> Tuple[server.TaskRadarServer, threading.Thread]:
+        srv = server.TaskRadarServer(
+            ("127.0.0.1", 0),
+            server.TaskRadarHandler,
+            collie_dir=collie_dir,
+            static_dir=STATIC_DIR,
+            data_dir=collie_dir / "task-radar",
+            instance_id="v010-sec-test",
+            active_interval=0.2,
+            idle_interval=0.5,
+            upstream_url=upstream_url,
+            fallback_upstream_url=fallback_upstream_url,
+            allowed_origin_ports=allowed_origin_ports,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, t
+
+    def _stop_srv(self, srv: server.TaskRadarServer, t: threading.Thread) -> None:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
+
+    def _raw_http(self, port: int, raw_req: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+            s.sendall(raw_req)
+            chunks: List[bytes] = []
+            while True:
+                part = s.recv(4096)
+                if not part:
+                    break
+                chunks.append(part)
+            return b"".join(chunks)
+
+    def test_host_port_pinning_enforced_in_standalone_and_proxy_modes(self) -> None:
+        class _OkUpstream(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        up = HTTPServer(("127.0.0.1", 0), _OkUpstream)
+        up_port = up.server_address[1]
+        up_t = threading.Thread(target=up.serve_forever, daemon=True)
+        up_t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cdir = Path(td)
+                # 1. Standalone mode: only bound_port is accepted for Host
+                srv_sa, t_sa = self._start_srv(cdir, upstream_url=None, fallback_upstream_url=None)
+                try:
+                    wrong_port = srv_sa.bound_port + 1 if srv_sa.bound_port < 65534 else srv_sa.bound_port - 1
+                    r_bad_port = self._raw_http(
+                        srv_sa.bound_port,
+                        f"GET /_task_radar/api/health HTTP/1.1\r\nHost: 127.0.0.1:{wrong_port}\r\nConnection: close\r\n\r\n".encode(),
+                    )
+                    self.assertIn(b"403", r_bad_port.splitlines()[0])
+                    self.assertIn(b"forbidden_host", r_bad_port)
+
+                    r_no_port = self._raw_http(
+                        srv_sa.bound_port,
+                        b"GET /_task_radar/api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                    )
+                    self.assertIn(b"403", r_no_port.splitlines()[0])
+                    self.assertIn(b"forbidden_host", r_no_port)
+
+                    r_evil = self._raw_http(
+                        srv_sa.bound_port,
+                        f"GET /_task_radar/api/health HTTP/1.1\r\nHost: evil.example:{srv_sa.bound_port}\r\nConnection: close\r\n\r\n".encode(),
+                    )
+                    self.assertIn(b"403", r_evil.splitlines()[0])
+
+                    r_ok = self._raw_http(
+                        srv_sa.bound_port,
+                        f"GET /_task_radar/api/health HTTP/1.1\r\nHost: 127.0.0.1:{srv_sa.bound_port}\r\nConnection: close\r\n\r\n".encode(),
+                    )
+                    self.assertIn(b"200", r_ok.splitlines()[0])
+                finally:
+                    self._stop_srv(srv_sa, t_sa)
+
+                # 2. Proxy mode with explicit allowed_origin_ports parsed from comma string
+                extra_ports = list(server._parse_allowed_origin_ports("18881, 18882"))
+                self.assertEqual(extra_ports, [18881, 18882])
+                srv_px, t_px = self._start_srv(
+                    cdir,
+                    upstream_url=f"http://127.0.0.1:{up_port}",
+                    allowed_origin_ports=extra_ports,
+                )
+                try:
+                    # Unlisted loopback port -> 403
+                    r_bad = self._raw_http(
+                        srv_px.bound_port,
+                        b"GET /api/ping HTTP/1.1\r\nHost: localhost:3000\r\nConnection: close\r\n\r\n",
+                    )
+                    self.assertIn(b"403", r_bad.splitlines()[0])
+                    self.assertIn(b"forbidden_host", r_bad)
+
+                    # Allowed extra port -> 200
+                    r_allow = self._raw_http(
+                        srv_px.bound_port,
+                        b"GET /_task_radar/api/health HTTP/1.1\r\nHost: 127.0.0.1:18881\r\nConnection: close\r\n\r\n",
+                    )
+                    self.assertIn(b"200", r_allow.splitlines()[0])
+
+                    # Cross-origin GET has zero ACAO header when origin port is not allowlisted
+                    r_xget = self._raw_http(
+                        srv_px.bound_port,
+                        f"GET /_task_radar/api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{srv_px.bound_port}\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n".encode(),
+                    )
+                    self.assertIn(b"200", r_xget.splitlines()[0])
+                    self.assertNotIn(b"access-control-allow-origin", r_xget.lower())
+
+                    # Cross-origin POST -> 403 origin_host_mismatch
+                    r_xpost = self._raw_http(
+                        srv_px.bound_port,
+                        f"POST /api/super/settings HTTP/1.1\r\nHost: 127.0.0.1:{srv_px.bound_port}\r\nOrigin: http://localhost:3000\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode(),
+                    )
+                    self.assertIn(b"403", r_xpost.splitlines()[0])
+                    self.assertIn(b"origin_host_mismatch", r_xpost)
+
+                    # Cross-site Sec-Fetch-Site POST -> 403 forbidden_fetch_site
+                    r_sfs = self._raw_http(
+                        srv_px.bound_port,
+                        f"POST /api/super/settings HTTP/1.1\r\nHost: 127.0.0.1:{srv_px.bound_port}\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode(),
+                    )
+                    self.assertIn(b"403", r_sfs.splitlines()[0])
+                    self.assertIn(b"forbidden_fetch_site", r_sfs)
+                finally:
+                    self._stop_srv(srv_px, t_px)
+        finally:
+            up.shutdown()
+            up.server_close()
+            up_t.join(timeout=2.0)
+
+    def test_runtime_probe_raw_command_handles_dash_and_spaces_in_exe_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "My - Workspace"
+            script = base / "plugin - dir" / "server.py"
+            data_dir = base / "data - dir"
+            script.parent.mkdir(parents=True)
+            data_dir.mkdir(parents=True)
+            script.write_text("# stub\n", encoding="utf-8")
+            resolved_script = script.resolve()
+
+            # Executable path containing ` - ` with flags (`-I -u`) -> must match!
+            raw_with_flags = f"/Applications/My - Tools/bin/python3 -I -u {resolved_script} --serve --data-dir {data_dir}"
+            self.assertTrue(
+                runtime_probe._match_raw_command(
+                    raw_with_flags,
+                    pid=4242,
+                    target_script=resolved_script,
+                    raw_expected_script=script,
+                    expected_data_dir=data_dir,
+                )
+            )
+
+            # Executable path containing ` - ` with NO flags -> must match!
+            raw_no_flags = f"/Applications/My - Tools/bin/python3.11 {resolved_script} --serve --data-dir {data_dir}"
+            self.assertTrue(
+                runtime_probe._match_raw_command(
+                    raw_no_flags,
+                    pid=4242,
+                    target_script=resolved_script,
+                    raw_expected_script=script,
+                    expected_data_dir=data_dir,
+                )
+            )
+
+            # Quoted executable path containing ` - ` -> must match!
+            raw_quoted = f'"/Applications/My - Tools/bin/python3" -I {resolved_script} --serve --data-dir {data_dir}'
+            self.assertTrue(
+                runtime_probe._match_raw_command(
+                    raw_quoted,
+                    pid=4242,
+                    target_script=resolved_script,
+                    raw_expected_script=script,
+                    expected_data_dir=data_dir,
+                )
+            )
+
+            # Forbidden `-c` / `-m` flags after ` - ` path -> must reject!
+            for bad_flag in ("-c evil", "-m http.server"):
+                raw_bad = f"/Applications/My - Tools/bin/python3 {bad_flag} {resolved_script} --serve --data-dir {data_dir}"
+                self.assertFalse(
+                    runtime_probe._match_raw_command(
+                        raw_bad,
+                        pid=4242,
+                        target_script=resolved_script,
+                        raw_expected_script=script,
+                        expected_data_dir=data_dir,
+                    )
+                )
+
+            # Non-python executable inside a directory containing `python - tools` -> must reject!
+            raw_non_py = f"/Applications/python - tools/not_python -I {resolved_script} --serve --data-dir {data_dir}"
+            self.assertFalse(
+                runtime_probe._match_raw_command(
+                    raw_non_py,
+                    pid=4242,
+                    target_script=resolved_script,
+                    raw_expected_script=script,
+                    expected_data_dir=data_dir,
+                )
+            )
+
+    def test_topic_lanes_ui_cfg_and_16_hue_color_registry(self) -> None:
+        # Undeclared dead key `default_enabled` is completely ignored; `topic_lanes_enabled` controls defaultEnabled
+        cfg_dead = server.resolve_topic_lanes_ui_cfg({"default_enabled": False}, proxy_prefix="/plugins/task-radar")
+        self.assertTrue(cfg_dead["defaultEnabled"])
+        self.assertEqual(cfg_dead["proxyPrefix"], "/plugins/task-radar")
+        self.assertEqual(cfg_dead["apiBase"], "/plugins/task-radar/_task_radar")
+
+        cfg_off = server.resolve_topic_lanes_ui_cfg(
+            {"topic_lanes_enabled": False, "tint_strength": "vivid", "focus_mode": "dim", "show_lane_badge": False},
+        )
+        self.assertFalse(cfg_off["defaultEnabled"])
+        self.assertEqual(cfg_off["tintStrength"], "vivid")
+        self.assertEqual(cfg_off["focusMode"], "dim")
+        self.assertFalse(cfg_off["showLaneBadge"])
+
+        # 16-hue immutable TopicColorRegistry + SnapshotCache assigns 16 distinct lanes and persists across reload
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / ".collie"
+            ddir = Path(td) / "data"
+            cdir.mkdir(parents=True)
+            now = int(time.time())
+            conn = _init_minimal_herd_db(cdir / "herd.db")
+            try:
+                for i in range(16):
+                    tname = f"demo-topic-{i:02d}"
+                    conn.execute(
+                        "INSERT INTO entries (id, at, thread, topic, data) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            f"e{i + 1}",
+                            now - 100 + i,
+                            "chat:main",
+                            tname,
+                            json.dumps({"id": f"e{i + 1}", "role": "collie", "topic": tname, "text": f"update {i}"}),
+                        ),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            reg1 = server.TopicColorRegistry(data_dir=ddir)
+            cache1 = server.SnapshotCache(cdir, ttl_sec=0.01, unchanged_ttl_sec=0.01, color_registry=reg1)
+            snap1, _fp1 = cache1.get(force=True)
+            colors1 = snap1["topic_colors"]
+            self.assertEqual(len(colors1), 16)
+            self.assertEqual(len(set(colors1.values())), 16)
+            self.assertTrue(all(0 <= x < 16 for x in colors1.values()))
+            self.assertTrue((ddir / "topic_colors.json").is_file())
+
+            # Reload registry from disk: every topic keeps its exact immutable lane
+            reg2 = server.TopicColorRegistry(data_dir=ddir)
+            cache2 = server.SnapshotCache(cdir, ttl_sec=0.01, unchanged_ttl_sec=0.01, color_registry=reg2)
+            snap2, _fp2 = cache2.get(force=True)
+            colors2 = snap2["topic_colors"]
+            self.assertEqual(colors2, colors1)
+
+    def test_v010_frontend_meta_prefix_single_sse_root_observer_and_proto_safety(self) -> None:
+        tl_js = (STATIC_DIR / "topic-lanes.js").read_text(encoding="utf-8")
+        inject_js = (STATIC_DIR / "inject.js").read_text(encoding="utf-8")
+        sidebar_js = (STATIC_DIR / "sidebar.js").read_text(encoding="utf-8")
+
+        # Static Layer 3 invariants on topic-lanes.js:
+        # 1. No whole-document.body subtree: true MutationObserver
+        self.assertIsNone(
+            re.search(r"observe\(\s*document\.body\s*,\s*\{[^}]*subtree\s*:\s*true", tl_js),
+            "topic-lanes.js must NOT observe document.body with subtree: true",
+        )
+        # 2. Zero unguarded direct CSS.escape(...) calls outside escapeCssIdent helper
+        css_escape_lines = [
+            line.strip()
+            for line in tl_js.splitlines()
+            if "CSS.escape(" in line and "typeof CSS.escape" not in line
+        ]
+        self.assertEqual(len(css_escape_lines), 1, f"Expected CSS.escape() only inside escapeCssIdent, got: {css_escape_lines}")
+        # 3. Same-origin /api/super/settings (no proxyPrefix), PATCH-only default_web_plugin, dead-code removal,
+        #    and unified Chinese sidebar labels + non-zero .total-pill gap
+        self.assertIn('return "/api/super/settings";', tl_js)
+        self.assertNotIn("`${pref}/api/super/settings`", tl_js)
+        self.assertIn('method: "PATCH"', tl_js)
+        self.assertNotIn('Object.prototype.hasOwnProperty.call(data.settings, "default_web_plugin")', tl_js)
+        self.assertNotIn("function assignTopicColors(", tl_js)
+        self.assertNotIn("function recordSequenceNeighbors(", tl_js)
+        self.assertNotIn("function addNeighborLink(", tl_js)
+        self.assertIn('meta[name="collie-plugin-proxy-prefix"]', tl_js)
+        self.assertIn('meta[name="collie-plugin-proxy-prefix"]', inject_js)
+        self.assertIn('meta[name="collie-plugin-proxy-prefix"]', sidebar_js)
+        self.assertIn("Object.create(null)", tl_js)
+
+        sidebar_html = (STATIC_DIR / "sidebar.html").read_text(encoding="utf-8")
+        sidebar_css = (STATIC_DIR / "sidebar.css").read_text(encoding="utf-8")
+        self.assertIn('lang="zh-CN"', sidebar_html)
+        self.assertIn("<span>共</span><span class=\"mono\" id=\"count-all\">0</span><span>个话题</span>", sidebar_html)
+        self.assertIn(">待拍板<", sidebar_html)
+        self.assertIn(">工作中<", sidebar_html)
+        self.assertIn(">已完成<", sidebar_html)
+        self.assertIn("已归档 ", sidebar_html)
+        self.assertNotIn("<span>Total </span>", sidebar_html)
+        self.assertNotIn(">Pending<", sidebar_html)
+        self.assertNotIn(">Running<", sidebar_html)
+        self.assertNotIn(">Done<", sidebar_html)
+        self.assertNotIn("Archived <span", sidebar_html)
+        total_pill_block = re.search(r"\.total-pill\s*\{([^}]+)\}", sidebar_css)
+        self.assertIsNotNone(total_pill_block)
+        self.assertIn("gap: 3px;", total_pill_block.group(1))
+
+        # Runtime Node.js behavioral tests:
+        # (a) inject.js reads <meta name="collie-plugin-proxy-prefix"> without inline window global
+        # (b) inject.js forwards snapshots to iframe so sidebar.js (embed=1) opens 0 duplicate EventSources
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+
+        harness = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+const inject = require(process.argv[1]);
+const physicsPath = process.argv[2];
+const sidebarPath = process.argv[3];
+
+// 1. inject.js resolveProxyPrefix reads <meta name="collie-plugin-proxy-prefix">
+const metaDoc = {
+  querySelector(sel) {
+    if (sel === 'meta[name="collie-plugin-proxy-prefix"]') {
+      return { getAttribute(name) { return name === "content" ? "/plugins/task-radar" : ""; } };
+    }
+    return null;
+  },
+};
+assert.strictEqual(
+  inject.resolveProxyPrefix(metaDoc, { pathname: "/", href: "http://127.0.0.1:7788/" }),
+  "/plugins/task-radar"
+);
+
+// 2. Embedded sidebar.js reuses parent's SSE via task-radar-snapshot postMessage (0 duplicate EventSource)
+const ORIGIN = "http://127.0.0.1:17799";
+let esCreatedCount = 0;
+let msgListeners = [];
+let parentPosts = [];
+const scheduledTimeouts = new Map();
+let nextTid = 1;
+
+function makeNode(tag, id) {
+  const attrs = new Map();
+  const classes = new Set();
+  const node = {
+    tagName: String(tag || "DIV").toUpperCase(),
+    id: id || "",
+    dataset: {},
+    style: { setProperty() {}, removeProperty() {} },
+    hidden: false,
+    textContent: "",
+    children: [],
+    classList: {
+      add: (...c) => c.forEach((x) => classes.add(x)),
+      remove: (...c) => c.forEach((x) => classes.delete(x)),
+      toggle: (c, f) => { const v = f === undefined ? !classes.has(c) : !!f; v ? classes.add(c) : classes.delete(c); return v; },
+      contains: (c) => classes.has(c),
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    appendChild(c) { node.children.push(c); return c; },
+    append(...cs) { cs.forEach((c) => { if (c && typeof c === "object") node.children.push(c); }); },
+    replaceChildren(...cs) { node.children = cs.slice(); },
+    remove() {},
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    getBoundingClientRect() { return { width: 264, height: 126, top: 0, left: 0 }; },
+    getContext() {
+      return new Proxy({}, { get: () => () => {} });
+    },
+  };
+  return node;
+}
+
+const byId = new Map();
+for (const id of [
+  "radar-rail", "tank-deck", "live-pill", "live-dot", "live-label", "btn-tab-all", "count-all",
+  "tanks-bay", "flow-toast", "flow-toast-from-dot", "flow-toast-from", "flow-toast-to",
+  "flow-toast-title", "tanks-stage", "tanks-canvas", "btn-capillary-dep", "burette-readouts",
+  "burette-col-pending", "burette-col-running", "burette-col-done", "burette-num-pending",
+  "burette-num-running", "burette-num-done", "pulse-strip", "pulse-running", "pulse-running-text",
+  "pulse-schedule", "pulse-schedule-text", "pulse-done-today", "pulse-today-text", "pipe-section",
+  "dep-filter-bar", "dep-filter-text", "btn-dep-filter-clear", "pipe-scroll", "pipe-stage",
+  "pipe-svg", "pipe-nodes", "pipe-empty", "archive-footer", "btn-archive-toggle", "count-archived",
+  "archive-caret", "archive-list",
+]) {
+  byId.set(id, makeNode(id === "tanks-canvas" ? "canvas" : "div", id));
+}
+
+const parentWin = {
+  postMessage(payload, targetOrigin) { parentPosts.push({ payload, targetOrigin }); },
+};
+
+const docEl = makeNode("html", "");
+const sandboxDoc = {
+  readyState: "complete",
+  documentElement: docEl,
+  getElementById: (id) => byId.get(id) || null,
+  createElement: (t) => makeNode(t, ""),
+  createElementNS: (_ns, t) => makeNode(t, ""),
+  createDocumentFragment: () => makeNode("fragment", ""),
+  querySelector: (sel) => sel === 'meta[name="collie-plugin-proxy-prefix"]'
+    ? { getAttribute: (k) => (k === "content" ? "/plugins/task-radar" : "") }
+    : null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+};
+
+const sandboxWin = {
+  location: {
+    origin: ORIGIN,
+    pathname: "/_task_radar/sidebar.html",
+    search: "?v=0.10.0&embed=1&theme=warm-light",
+    href: ORIGIN + "/_task_radar/sidebar.html?v=0.10.0&embed=1&theme=warm-light",
+  },
+  parent: parentWin,
+  document: sandboxDoc,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame: () => {},
+  setTimeout: (fn, delay) => { const id = nextTid++; scheduledTimeouts.set(id, { fn, delay }); return id; },
+  clearTimeout: (id) => { scheduledTimeouts.delete(id); },
+  setInterval: () => 1,
+  clearInterval: () => {},
+  addEventListener: (ev, fn) => { if (ev === "message") msgListeners.push(fn); },
+  fetch: () => Promise.resolve({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({
+      topics: [{ id: "topic:Alpha", title: "Alpha", topic: "Alpha", bucket: "running", state: "running" }],
+      counts: { pending: 0, running: 1, done: 0, archived: 0 },
+    }),
+  }),
+  EventSource: function FakeEventSource() {
+    esCreatedCount += 1;
+    this.addEventListener = () => {};
+    this.close = () => {};
+  },
+};
+sandboxWin.window = sandboxWin;
+sandboxWin.globalThis = sandboxWin;
+sandboxWin.URLSearchParams = URLSearchParams;
+
+const ctx = vm.createContext(sandboxWin);
+vm.runInContext(fs.readFileSync(physicsPath, "utf8"), ctx);
+vm.runInContext(fs.readFileSync(sidebarPath, "utf8"), ctx);
+
+// Parent pushes snapshot via strict same-origin postMessage
+msgListeners.forEach((fn) => fn({
+  origin: ORIGIN,
+  source: parentWin,
+  data: {
+    type: "task-radar-snapshot",
+    snapshot: {
+      topics: [{ id: "topic:Alpha", title: "Alpha", topic: "Alpha", bucket: "running", state: "running" }],
+      counts: { pending: 0, running: 1, done: 0, archived: 0 },
+    },
+  },
+}));
+
+// Fire any remaining timeouts — embedded sidebar MUST NOT open a duplicate EventSource!
+for (const entry of Array.from(scheduledTimeouts.values())) {
+  entry.fn();
+}
+assert.strictEqual(esCreatedCount, 0, "embedded sidebar.js MUST reuse parent SSE instead of opening a duplicate EventSource");
+assert.strictEqual(sandboxWin.TaskRadarSidebar.getLiveCounts().running, 1);
+
+console.log("V010_FRONTEND_SECURITY_OK");
+"""
+        res = subprocess.run(
+            [
+                node_bin,
+                "-e",
+                harness,
+                str(STATIC_DIR / "inject.js"),
+                str(STATIC_DIR / "physics_engine.js"),
+                str(STATIC_DIR / "sidebar.js"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        self.assertEqual(res.returncode, 0, f"v0.10.0 frontend security harness failed: {res.stderr}\n{res.stdout}")
+        self.assertIn("V010_FRONTEND_SECURITY_OK", res.stdout)
 
 
 if __name__ == "__main__":

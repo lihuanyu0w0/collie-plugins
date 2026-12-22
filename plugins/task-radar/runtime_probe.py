@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 PLUGIN_ID = "task-radar"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 17799
-DEFAULT_VERSION = "0.9.6"
+DEFAULT_VERSION = "0.10.0"
 VERSION_RE = re.compile(r'^__version__\s*=\s*["\']([^"\']+)["\']', re.M)
 _FORBIDDEN_PY_FLAG_RE = re.compile(r"(?:^|\s)-(?:c|m)(?:\s|$|\S)")
 _SERVE_FLAG_RE = re.compile(r"(?:^|\s)--serve(?:\s|$)")
@@ -246,6 +246,69 @@ def _match_argv(
     return True
 
 
+_PY_FLAG_TOKEN_RE = re.compile(r"^-[A-Za-z0-9_-]+$")
+_RAW_PY_FLAG_SPLIT_RE = re.compile(r"\s+(?=-[A-Za-z-])")
+
+
+def _validate_raw_python_flags(flags_part: str) -> bool:
+    """Validate optional Python CLI flags appearing between executable and script path."""
+    if not flags_part:
+        return True
+    toks = flags_part.split()
+    i = 0
+    while i < len(toks):
+        opt = toks[i]
+        if opt == "--":
+            return i == len(toks) - 1
+        if not _PY_FLAG_TOKEN_RE.match(opt):
+            return False
+        if opt in ("-c", "-m") or opt.startswith("-c") or opt.startswith("-m"):
+            return False
+        if opt in ("-W", "-X"):
+            if i + 1 >= len(toks):
+                return False
+            i += 2
+            continue
+        i += 1
+    return True
+
+
+def _split_raw_python_and_flags(before_script: str) -> Optional[Tuple[str, str]]:
+    """Split raw `ps` prefix into `(python_exe, flags)` safely even when path contains spaces or ` - `."""
+    text = (before_script or "").strip()
+    if not text:
+        return None
+
+    # Quoted executable path (e.g. `"/path/My - App/python3" -I`)
+    if text[0] in ("'", '"'):
+        q = text[0]
+        end_q = text.find(q, 1)
+        if end_q > 1:
+            exe_part = text[1:end_q].strip()
+            flags_part = text[end_q + 1 :].strip()
+            exe_name = Path(exe_part).name
+            if exe_name and not any(ch.isspace() for ch in exe_name) and exe_name.lower().startswith("python"):
+                if _validate_raw_python_flags(flags_part):
+                    return exe_part, flags_part
+        return None
+
+    # Unquoted executable path: check no-flags first, then candidate option boundaries right-to-left
+    split_positions = [m.start() for m in _RAW_PY_FLAG_SPLIT_RE.finditer(text)] + [len(text)]
+    for pos in reversed(split_positions):
+        exe_part = text[:pos].strip().strip("\"'")
+        flags_part = text[pos:].strip()
+        if not exe_part:
+            continue
+        exe_name = Path(exe_part).name
+        if not exe_name or any(ch.isspace() for ch in exe_name):
+            continue
+        if not exe_name.lower().startswith("python"):
+            continue
+        if _validate_raw_python_flags(flags_part):
+            return exe_part, flags_part
+    return None
+
+
 def _match_raw_command(
     raw_cmd: str,
     *,
@@ -283,14 +346,11 @@ def _match_raw_command(
     if not matched_script or not before_script:
         return False
 
-    # Split python executable from optional python flags (first whitespace followed by `-`)
-    flag_match = re.search(r"\s+(-.*)$", before_script)
-    if flag_match:
-        exe_part = before_script[: flag_match.start()].strip().strip("\"'")
-        flags_part = flag_match.group(1).strip()
-    else:
-        exe_part = before_script.strip().strip("\"'")
-        flags_part = ""
+    # Split python executable from optional python flags without breaking paths containing spaces or ` - `
+    split_res = _split_raw_python_and_flags(before_script)
+    if split_res is None:
+        return False
+    exe_part, flags_part = split_res
 
     if not exe_part or not Path(exe_part).name.lower().startswith("python"):
         return False

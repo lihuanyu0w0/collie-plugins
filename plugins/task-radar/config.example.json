@@ -3,6 +3,12 @@
   "upstream_url": "auto",
   "fallback_upstream_url": "http://127.0.0.1:7788",
   "lookback_days": 7,
-  "sse_active_interval_sec": 1.5,
-  "sse_idle_interval_sec": 5.0
+  "sse_active_interval_sec": 2.5,
+  "sse_idle_interval_sec": 5.0,
+  "topic_lanes_enabled": true,
+  "tint_strength": "balanced",
+  "show_lane_badge": true,
+  "show_quick_bar": true,
+  "focus_mode": "filter",
+  "allowed_origin_ports": ""
 }

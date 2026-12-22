@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
   "id": "task-radar",
-  "name": "牧群总览",
-  "subtitle": "左侧可折叠墨线牧场态势栏：一眼看清待拍板、Swarm 实时战况与全局脉搏",
-  "description": "零依赖、纯只读的 Collie 左侧态势总览插件：以极简墨线牧场画布（1:1 云朵小羊 + 边牧实时赶羊跃栏）呈现待拍板、工作中与已完成三态全局；自带实时运行脉搏条（在跑数、下个定时、今日战果），点击话题一步直达右侧对话，展开即可透视 Subagent/Swarm 实时执行态与节点耗时；支持零配置自动串联同机其他 UI 反代插件（装完即共存），严格只读 herd.db、零数据外传、支持 ?native=1 随时回退原生。",
+  "name": "Flock Overview",
+  "subtitle": "Unified situation radar & Topic Lanes: collapsible ink-line meadow sidebar, 16-hue chat ribbons, and 3-row capsule bar",
+  "description": "Zero-dependency, loopback-only reverse proxy and unified situation view for Collie: pairs a collapsible Flock Overview sidebar (ink-line meadow canvas, runtime pulse strip, and Subagent/Swarm drawer) with synchronized 16-hue Topic Lanes ribbons, 3-row capsule bar, and draft cache. Read-only herd.db collector, zero telemetry, ?native=1 bypass.",
   "kind": "service",
-  "version": "0.9.6",
+  "version": "0.10.0",
   "min_collie_version": "0.4.4",
   "author": "LuckyCM",
   "license": "MIT",
@@ -70,10 +70,10 @@
       "key": "sse_active_interval_sec",
       "label": "Active SSE poll interval (seconds)",
       "type": "number",
-      "default": 1.5,
+      "default": 2.5,
       "min": 0.5,
       "max": 15,
-      "help": "Shared snapshot cache poll interval while changes are active (default 1.5s)."
+      "help": "Shared snapshot cache poll interval while changes are active (default 2.5s)."
     },
     {
       "key": "sse_idle_interval_sec",
@@ -83,6 +83,58 @@
       "min": 1,
       "max": 30,
       "help": "Backoff poll interval when no state changes occur (default 5s) to reduce CPU and disk I/O."
+    },
+    {
+      "key": "topic_lanes_enabled",
+      "label": "Enable merged Topic Lanes ribbons & bottom capsule bar",
+      "type": "boolean",
+      "default": true,
+      "help": "Inject synchronized Topic Lanes pastel ribbons and 3-row bottom capsule bar driven by collector.py."
+    },
+    {
+      "key": "tint_strength",
+      "label": "Topic ribbon wash strength",
+      "type": "select",
+      "default": "balanced",
+      "options": [
+        { "value": "subtle", "label": "Subtle paper tint (most understated)" },
+        { "value": "balanced", "label": "Balanced pastel wash (recommended default)" },
+        { "value": "vivid", "label": "Vivid lane contrast (best for many parallel topics)" }
+      ],
+      "help": "Left-to-right pastel wash intensity for right-side topic ribbons."
+    },
+    {
+      "key": "show_lane_badge",
+      "label": "Show topic header badge on first message of each run",
+      "type": "boolean",
+      "default": true,
+      "help": "Display compact topic badge at the start of each contiguous topic run."
+    },
+    {
+      "key": "show_quick_bar",
+      "label": "Show 3-row bottom capsule bar above composer",
+      "type": "boolean",
+      "default": true,
+      "help": "Display pending / running / done 3-row capsule bar synced with the left sidebar."
+    },
+    {
+      "key": "focus_mode",
+      "label": "Topic capsule click focus mode",
+      "type": "select",
+      "default": "filter",
+      "options": [
+        { "value": "filter", "label": "Focus filter (show only this topic; click again to restore)" },
+        { "value": "dim", "label": "Soft dim (highlight this topic while dimming others)" },
+        { "value": "drawer", "label": "Open Collie native topic drawer" }
+      ],
+      "help": "Click-to-focus behavior when clicking a topic capsule or ribbon badge."
+    },
+    {
+      "key": "allowed_origin_ports",
+      "label": "Allowed extra loopback origin ports (optional)",
+      "type": "string",
+      "default": "",
+      "help": "Optional comma-separated loopback ports (e.g. \"8080,8081\") allowed for cross-port Host/Origin/CORS and frame-ancestors. Leave empty for strict same-origin."
     }
   ]
 }

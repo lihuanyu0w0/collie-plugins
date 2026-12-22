@@ -1,5 +1,5 @@
 /**
- * task-radar v0.9.6 · Collie Live Left-Sidebar Zero-Destruction Mutual-Fold Injector
+ * task-radar v0.10.0 · Collie Live Left-Sidebar Zero-Destruction Mutual-Fold Injector
  *
  * Verified against live Collie Hub DOM (`http://127.0.0.1:7788/`):
  *   aside.side > #side-full
@@ -32,7 +32,7 @@
 })(typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : this, () => {
   "use strict";
 
-  const PLUGIN_VERSION = "0.9.6";
+  const PLUGIN_VERSION = "0.10.0";
   const VERSION = PLUGIN_VERSION;
   const LOCAL_ARCHIVE_STORAGE_KEY = "taskRadar.archivedTopics.v1";
   const LOCAL_ARCHIVE_TTL_MS = 30 * 86400 * 1000;
@@ -71,6 +71,17 @@
   }
 
   function resolveProxyPrefix(doc, loc) {
+    try {
+      if (doc && typeof doc.querySelector === "function") {
+        const meta = doc.querySelector('meta[name="collie-plugin-proxy-prefix"]');
+        const content =
+          meta && typeof meta.getAttribute === "function" ? meta.getAttribute("content") : "";
+        const p = String(content || "").trim().replace(/\/+$/, "");
+        if (p && p.startsWith("/")) return p;
+      }
+    } catch (_err) {
+      // ignore
+    }
     try {
       if (typeof window !== "undefined" && typeof window.__colliePluginProxyPrefix === "string") {
         const p = window.__colliePluginProxyPrefix.replace(/\/+$/, "");
@@ -759,6 +770,7 @@
     const state = {
       expanded: false,
       counts: { pending: 0, running: 0, done: 0, archived: 0 },
+      lastSnapshot: null,
       theme: detectCollieTheme(doc, win),
       iframeMounted: false,
       iframeCountsReady: false,
@@ -897,6 +909,9 @@
       iframeEl.setAttribute("src", buildIframeSrc());
       iframeEl.addEventListener("load", () => {
         syncThemeToIframe();
+        if (state.lastSnapshot) {
+          postToIframe({ type: "task-radar-snapshot", snapshot: state.lastSnapshot });
+        }
         if (state.expanded) {
           postToIframe({ type: "task-radar-expanded", expanded: true, version: PLUGIN_VERSION });
         }
@@ -917,6 +932,9 @@
         drawerEl.setAttribute("data-tr-open", "1");
         drawerEl.setAttribute("aria-hidden", "false");
         syncThemeToIframe();
+        if (state.lastSnapshot) {
+          postToIframe({ type: "task-radar-snapshot", snapshot: state.lastSnapshot });
+        }
         postToIframe({ type: "task-radar-expanded", expanded: true, version: PLUGIN_VERSION });
       } else {
         drawerEl.setAttribute("data-tr-open", "0");
@@ -940,6 +958,55 @@
       renderToggle();
     }
 
+    function publishSnapshot(snap) {
+      if (!snap || typeof snap !== "object") return;
+      state.lastSnapshot = snap;
+      if (iframeEl) {
+        postToIframe({ type: "task-radar-snapshot", snapshot: snap });
+      }
+      if (win) {
+        win.__TASK_RADAR_LAST_SNAPSHOT__ = snap;
+        try {
+          if (typeof win.CustomEvent === "function" && typeof win.dispatchEvent === "function") {
+            win.dispatchEvent(new win.CustomEvent("task-radar:snapshot", { detail: snap }));
+          }
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+
+    function broadcastArchiveChangedToHost(source) {
+      if (state.lastSnapshot) {
+        applyCounts(_applyLocalArchiveToCounts(state.lastSnapshot, state.lastSnapshot.topics, win));
+      }
+      if (source !== "iframe") {
+        postToIframe({ type: "task-radar-archive-changed" });
+      }
+      if (source !== "host" && win) {
+        try {
+          if (typeof win.CustomEvent === "function" && typeof win.dispatchEvent === "function") {
+            win.dispatchEvent(
+              new win.CustomEvent("task-radar:archive-changed", { detail: { source: "iframe" } })
+            );
+          }
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+
+    if (win) {
+      win.__TASK_RADAR_LOCATE_TOPIC__ = (payload) => locateTopicInMainChat(doc, win, payload);
+      if (typeof win.addEventListener === "function") {
+        win.addEventListener("task-radar:archive-changed", (ev) => {
+          const src = ev && ev.detail && ev.detail.source;
+          if (src === "iframe") return;
+          broadcastArchiveChangedToHost("host");
+        });
+      }
+    }
+
     toggleBtn.addEventListener("click", () => {
       setExpanded(!state.expanded);
     });
@@ -954,6 +1021,9 @@
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "tr_iframe_ready") {
           syncThemeToIframe();
+          if (state.lastSnapshot) {
+            postToIframe({ type: "task-radar-snapshot", snapshot: state.lastSnapshot });
+          }
           if (state.expanded) {
             postToIframe({ type: "task-radar-expanded", expanded: true, version: PLUGIN_VERSION });
           }
@@ -968,6 +1038,8 @@
               res
             )
           );
+        } else if (msg.type === "task-radar-archive-changed") {
+          broadcastArchiveChangedToHost("iframe");
         }
       });
     }
@@ -1034,8 +1106,11 @@
           .fetch(snapUrl, { cache: "no-store", credentials: "same-origin" })
           .then((r) => (r && r.ok ? r.json() : null))
           .then((data) => {
-            if (data && !state.iframeCountsReady) {
-              applyCounts(_applyLocalArchiveToCounts(data, data.topics, win));
+            if (data) {
+              publishSnapshot(data);
+              if (!state.iframeCountsReady) {
+                applyCounts(_applyLocalArchiveToCounts(data, data.topics, win));
+              }
             }
           })
           .catch(() => {
@@ -1064,6 +1139,7 @@
             try {
               const snap = JSON.parse(ev.data);
               stopPoll();
+              publishSnapshot(snap);
               if (!state.iframeCountsReady) {
                 applyCounts(_applyLocalArchiveToCounts(snap, snap && snap.topics, win));
               }
