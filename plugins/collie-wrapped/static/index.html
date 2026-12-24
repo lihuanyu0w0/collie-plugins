@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script src="./theme-init.js"></script>
+  <title>Collie Wrapped · 牧场年鉴</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./i18n.js"></script>
+  <script defer src="./illustrations.js"></script>
+  <script defer src="./charts.js"></script>
+  <script defer src="./card.js"></script>
+  <script defer src="./app.js"></script>
+</head>
+<body class="mode-story">
+  <a href="#main-content" class="skip-link visually-hidden" id="skip-link">跳至正文</a>
+
+  <header class="topbar" id="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true" id="brand-mark"></span>
+        <span class="brand-name" id="brand-name">Collie 牧场年鉴</span>
+        <span class="brand-sep" aria-hidden="true">·</span>
+        <label class="visually-hidden" for="year-select" id="year-select-label">选择年份</label>
+        <select id="year-select" class="year-select" aria-labelledby="year-select-label"></select>
+      </div>
+
+      <div class="controls-group" role="toolbar" aria-label="视图与显示选项" id="controls-toolbar">
+        <div class="mode-switch" role="group" aria-label="阅读模式" id="mode-switch">
+          <button type="button" class="mode-btn is-active" data-mode="story" aria-pressed="true" id="btn-mode-story">分幕</button>
+          <button type="button" class="mode-btn" data-mode="scroll" aria-pressed="false" id="btn-mode-scroll">长卷</button>
+        </div>
+
+        <button type="button" class="ghost-btn privacy-btn" id="btn-privacy" aria-pressed="false">
+          <span class="btn-icon" aria-hidden="true" id="icon-privacy"></span>
+          <span class="btn-label" id="label-privacy">火漆脱敏</span>
+        </button>
+
+        <button type="button" class="ghost-btn lang-btn" id="btn-lang" aria-label="Switch to English">EN</button>
+
+        <button type="button" class="ghost-btn icon-only theme-btn" id="btn-theme">
+          <span class="theme-opt theme-opt-to-dark">
+            <span class="btn-icon" aria-hidden="true" id="icon-moon"></span>
+            <span class="visually-hidden" id="label-to-dark">切换至牧场星夜深色模式</span>
+          </span>
+          <span class="theme-opt theme-opt-to-light">
+            <span class="btn-icon" aria-hidden="true" id="icon-sun"></span>
+            <span class="visually-hidden" id="label-to-light">切换至暖棉纸浅色模式</span>
+          </span>
+        </button>
+      </div>
+    </div>
+
+    <div class="privacy-ribbon" id="privacy-ribbon" hidden>
+      <div class="privacy-ribbon-inner">
+        <span class="ribbon-wax" aria-hidden="true" id="ribbon-wax"></span>
+        <span id="privacy-ribbon-text">隐私火漆已封缄：话题、任务与狗友原名均已封存为「秘密牧场」代号，所有真实数字与趣味评语保留，可安心发群晒图。</span>
+      </div>
+    </div>
+  </header>
+
+  <nav class="paw-trail-nav" id="story-progress" aria-label="年鉴幕次爪印进度"></nav>
+
+  <main id="main-content" class="yearbook-stage" tabindex="-1">
+    <div class="loading-state" id="loading-state">
+      <div class="loading-mark" aria-hidden="true" id="loading-mark"></div>
+      <p id="loading-text">正在轻轻翻开本机牧场手账…</p>
+    </div>
+    <div class="acts-host" id="chapters-host" hidden></div>
+  </main>
+
+  <nav class="act-pager" id="story-nav" aria-label="幕次翻页" hidden>
+    <div class="act-pager-inner">
+      <button type="button" class="pager-btn" id="btn-prev">
+        <span aria-hidden="true" class="pager-arrow">&#8592;</span>
+        <span id="label-prev">上一幕</span>
+      </button>
+      <span class="pager-index tabular" id="step-indicator" aria-live="off">01 / 06</span>
+      <button type="button" class="pager-btn pager-btn-next" id="btn-next">
+        <span id="label-next">下一幕</span>
+        <span aria-hidden="true" class="pager-arrow">&#8594;</span>
+      </button>
+    </div>
+  </nav>
+
+  <footer class="colophon" id="colophon">
+    <div class="colophon-inner">
+      <span id="colophon-left">100% 本机只读（SQLite mode=ro）· 零外链 · 零遥测</span>
+      <span class="colophon-right" id="colophon-right">COLLIE PASTURE YEARBOOK</span>
+    </div>
+  </footer>
+
+  <div id="live-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>
