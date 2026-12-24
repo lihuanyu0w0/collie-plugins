@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="16" fill="#F7F3EB"/>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="13.5" fill="none" stroke="#246A46" stroke-width="1.5" stroke-opacity="0.35"/>
+  <!-- Ears -->
+  <path d="M18 27 L13 13 Q19 10 26 20 Z" fill="#171614"/>
+  <path d="M46 27 L51 13 Q45 10 38 20 Z" fill="#171614"/>
+  <!-- Head base -->
+  <ellipse cx="32" cy="34" rx="16" ry="15" fill="#171614"/>
+  <!-- White Collie blaze & muzzle -->
+  <path d="M32 19 C30 25 29 29 24 34 C20 38 22 47 32 48 C42 47 44 38 40 34 C35 29 34 25 32 19 Z" fill="#FBF8F2"/>
+  <!-- Eyes -->
+  <circle cx="24.5" cy="32" r="2.1" fill="#FBF8F2"/>
+  <circle cx="24.8" cy="32" r="1.2" fill="#171614"/>
+  <circle cx="39.5" cy="32" r="2.1" fill="#FBF8F2"/>
+  <circle cx="39.2" cy="32" r="1.2" fill="#171614"/>
+  <!-- Nose & smile -->
+  <ellipse cx="32" cy="38.2" rx="3.2" ry="2.3" fill="#171614"/>
+  <path d="M28.2 42.4 Q32 45.6 35.8 42.4" fill="none" stroke="#171614" stroke-width="1.6" stroke-linecap="round"/>
+  <!-- Pasture kerchief -->
+  <path d="M20 48 Q32 54 44 48 L36 56 Q32 58 28 56 Z" fill="#246A46"/>
+  <circle cx="32" cy="53.2" r="2.1" fill="#C85A32"/>
+</svg>

@@ -6,6 +6,7 @@
     "plugins/cua-driver/plugin.json",
     "plugins/freefall/plugin.json",
     "plugins/task-radar/plugin.json",
-    "plugins/collie-pasture/plugin.json"
+    "plugins/collie-pasture/plugin.json",
+    "plugins/collie-wrapped/plugin.json"
   ]
 }
